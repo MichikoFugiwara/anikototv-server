@@ -1,0 +1,116 @@
+# An!kotoTv Online System — Setup Guide (Hindi)
+
+Isse tum jo episode upload karoge, wo dost ko bhi dikhega.
+Teen hisse hain: **Render** (server, free), **MongoDB Atlas** (episode list, free, tumhare paas hai),
+**Cloudinary** (video file, free, naya account banana hai, card nahi lagta).
+
+> ⚠️ Koi bhi key/password chat me mat bhejna. Sirf Render ke Environment me daalna hai.
+
+---
+
+## Step 1: Cloudinary account banao (5 minute, mobile se hoga)
+
+1. Browser me kholo:
+```
+https://cloudinary.com/users/register/free
+```
+2. Apni Gmail se sign up karo. Card nahi mangega, Free plan chunna.
+3. Login ke baad Dashboard par 3 cheezein dikhengi. Note kar lo:
+```
+Cloud name
+API Key
+API Secret
+```
+(API Secret dekhne ke liye "Reveal" / aankh wale button par dabana pad sakta hai.)
+
+**Free limit yaad rakho:** ek video **100 MB tak**, mahine ke 25 credits
+(storage + dekhne ki bandwidth milakar lagbhag 25 GB ke aas-paas).
+100 MB se badi file ke liye app me direct link ya Telegram link daalna.
+
+## Step 2: Render par server lagao
+
+1. Pehle ye server code GitHub par chahiye. Nina ko bolo, wo
+   `ankototv-server` folder tumhare GitHub par daal degi (tumhare bolne par).
+2. Render kholo:
+```
+https://dashboard.render.com
+```
+3. **New +** → **Web Service** → apna GitHub repo chuno jisme server code hai.
+4. Ye settings rakho (copy-paste):
+```
+Name: ankototv-server
+Runtime: Node
+Build Command: npm install
+Start Command: npm start
+Instance Type: Free
+```
+5. **Environment** wale hisse me ye 5 naam ek-ek karke add karo,
+   value saamne daalni hai (value sirf yahin daalna, chat me nahi):
+```
+ADMIN_CODE
+```
+Value: apna banaya hua gupt code, jaise koi lamba password. Yehi code app me daaloge. Dost ko mat dena.
+```
+MONGO_URI
+```
+Value: tumhara MongoDB Atlas connection string (jo Nina bot me use hota hai, wahi chalega).
+MongoDB Atlas me Network Access me `0.0.0.0/0` hona chahiye (bot ke liye pehle se hai).
+```
+CLOUDINARY_CLOUD_NAME
+```
+```
+CLOUDINARY_API_KEY
+```
+```
+CLOUDINARY_API_SECRET
+```
+Value: Step 1 wali teen cheezein.
+6. **Create Web Service** dabao. 2-4 minute me Live ho jayega.
+7. Upar tumhara server link milega, aisa:
+```
+https://ankototv-server.onrender.com
+```
+Browser me kholkar dekho, `{"ok":true,...}` dikhna chahiye.
+
+**Render free ki baat:** 15 minute koi na khole to server so jata hai.
+Phir pehli baar khulne me lagbhag **1 minute** lagta hai. App me ye likha aayega,
+ghabrana mat. Video Cloudinary se chalta hai, wo nahi sota.
+
+## Step 3: App me setting karo (sirf tumhare phone me)
+
+1. Naya APK install karo:
+```
+An!kotoTv-online.apk
+```
+Purane app ke upar hi install ho jayega, data nahi mitega.
+2. App kholo → neeche **🌐 Episodes** → **⚙ Owner Setting**.
+3. Server link daalo (Step 2 wala), phir apna **Admin code** daalo → **Save Karo**.
+4. Ab upload wala dabba dikhega. Anime ka naam, episode ka naam likho,
+   **Phone se Video Online Upload Karo** dabakar video chuno.
+   Upload ka % dikhega. Ho jane par episode online list me aa jayega.
+
+## Step 4: Dost ko do
+
+Dost ko wahi `An!kotoTv-online.apk` bhejo. Use **koi code nahi dena**.
+Wo app kholega, **🌐 Episodes** me tumhare saare online episode dikhenge,
+dabate hi app ke andar chalenge. Wo upload nahi kar sakta.
+
+## Roz ka kaam
+
+- **Naya episode:** Episodes tab → naam likho → video upload ya link add.
+  Anime ke page (detail) se bhi online upload hota hai, episode usi anime ke neeche dikhega.
+- **Badi file (100 MB se upar):** video Telegram channel par daalo,
+  us post ka link app me "Link Online Add Karo" se daal do.
+  Ya kahin aur rakha direct `.mp4` link daal do. List sab ko dikhegi.
+- **Delete:** sirf tumhare app me episode ke saamne 🗑 dikhega.
+- **Phone wala upload** (purana wala) ab bhi hai, wo sirf tumhe dikhta hai.
+
+## Problem aaye to
+
+| Problem | Matlab |
+|---|---|
+| "Server se jud nahi paya" | Net band hai, ya server link galat hai, ya Render par service Live nahi hai |
+| Pehli baar 1 minute laga | Render free server soya tha, jag gaya. Normal hai |
+| "Admin code galat hai" | App wala code aur Render wala `ADMIN_CODE` alag hai |
+| Upload 100 MB par ruka | Cloudinary free limit. Link wala tareeka use karo |
+| Video nahi chala | MKV/HEVC format app me nahi chalta, MP4 (H.264) rakho |

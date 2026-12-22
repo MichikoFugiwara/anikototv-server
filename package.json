@@ -1,0 +1,1 @@
+{"dependencies":{"mongodb":"^6.0.0"},"description":"An!kotoTv shared episode list server (Render free + MongoDB Atlas + Cloudinary free)","engines":{"node":">=18"},"main":"server.js","name":"ankototv-server","scripts":{"start":"node server.js"},"version":"1.0.0"}
