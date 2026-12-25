@@ -132,3 +132,46 @@ REDIS_URL
 ```
 - Redis band ho ya galat ho, server rukega nahi — memory cache se chalega.
 - Check: server link kholo, `"cache":"redis"` ya `"cache":"memory"` dikhega.
+
+
+## Security (v19): Argon2id + RBAC + injection rok
+
+Sach baat pehle: is app me **koi login/password nahi hai** aur database
+**MongoDB (NoSQL) hai, SQL nahi** — isliye SQL injection yahan lagta hi nahi.
+Jo hai, use surakshit kiya hai:
+
+- **Argon2id:** admin code ab Argon2id hash se check hota hai. Chori hua
+  hash dekh kar asli code nahi padha ja sakta, aur har guess dheema padta hai.
+- **RBAC (role):** bina code = **Viewer** (sirf dekhna), uploader code =
+  **Uploader** (upload haan, delete nahi), admin code = **Owner/Admin**
+  (upload + delete). Dost ko koi code mat do, wo viewer rahega.
+- **NoSQL injection rok:** `$` wale key, object-type value, galat type —
+  sab server par reject hote hain. User ka data seedha database query
+  me kabhi nahi jata.
+
+### Abhi kuch karna hai? Nahi.
+Tumhara purana `ADMIN_CODE` waise hi chalega — server start hote hi use
+memory me Argon2id hash bana leta hai, plaintext compare nahi hota.
+
+### Aur surakshit karna ho to (optional, baad me)
+Render ke Environment me asli code ki jagah sirf uska Argon2id hash rakho,
+phir asli code Render se bhi hat jayega. Naam exact copy-paste:
+```
+ADMIN_CODE_HASH
+```
+Value: apne admin code ka Argon2id PHC hash (aisi shakal ka hota hai:
+`$argon2id$v=19$m=19456,t=2,p=1$...$...`). Hash banane ke liye Nina ko bolo,
+wo bina code chat me liye tareeka bata degi. `ADMIN_CODE_HASH` set hone ke
+baad purana wala hata do:
+```
+ADMIN_CODE
+```
+Uploader role chahiye to (kisi dost ko sirf upload dena ho, delete nahi),
+uska code/hash in naamon se daalo — na daalo to ye role band rehta hai:
+```
+UPLOADER_CODE_HASH
+```
+```
+UPLOADER_CODE
+```
+⚠️ Code/hash ki value chat ya GitHub me kabhi mat bhejna, sirf Render me.

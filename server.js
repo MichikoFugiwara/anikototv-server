@@ -6,6 +6,12 @@
  *   ye server sirf signature deta hai). Bina Cloudinary ke local-disk mode (sirf local test,
  *   Render free par disk mit jati hai isliye production me Cloudinary zaroori hai).
  * - Upload/delete sirf admin code (x-admin-code header) se. Dekhna sab ke liye khula.
+ * v19 security: koi SQL nahi (MongoDB/NoSQL), koi user password/login nahi.
+ *   Admin/uploader code Argon2id hash se verify hota hai (ADMIN_CODE_HASH /
+ *   UPLOADER_CODE_HASH preferred; purana ADMIN_CODE/UPLOADER_CODE startup par
+ *   memory me hash ho jata hai, plaintext compare/store nahi hota).
+ *   RBAC: viewer=dekhna, uploader=upload (delete nahi), admin=upload+delete.
+ *   NoSQL injection rok: $/dot wale key, galat type, object query me kabhi nahi.
  */
 const http = require("http");
 const fs = require("fs");
@@ -14,7 +20,14 @@ const crypto = require("crypto");
 const zlib = require("zlib");
 
 const PORT = process.env.PORT || 10000;
-const ADMIN_CODE = process.env.ADMIN_CODE || "";
+/* v19: code env se padho, phir process.env se hata do taaki plaintext
+   kahin bacha na rahe. Hash initAuth() me banta hai (neeche). */
+let ADMIN_CODE_PLAIN = process.env.ADMIN_CODE || "";
+let ADMIN_CODE_HASH_ENV = (process.env.ADMIN_CODE_HASH || "").trim();
+let UPLOADER_CODE_PLAIN = process.env.UPLOADER_CODE || "";
+let UPLOADER_CODE_HASH_ENV = (process.env.UPLOADER_CODE_HASH || "").trim();
+delete process.env.ADMIN_CODE;
+delete process.env.UPLOADER_CODE;
 const MONGO_URI = process.env.MONGO_URI || "";
 const CLD_NAME = process.env.CLOUDINARY_CLOUD_NAME || "";
 const CLD_KEY = process.env.CLOUDINARY_API_KEY || "";
@@ -80,12 +93,54 @@ async function listEpisodesPage(animeId, limit, offset) {
     .slice().sort((a, b) => b.createdAt - a.createdAt);
   return { episodes: all.slice(offset, offset + limit).map(cleanEpisode), total: all.length };
 }
+/* ---------- v19 input validation (NoSQL injection rok) ----------
+ * User ka bheja object kabhi seedha Mongo query me nahi jata.
+ * $ se shuru / dot wale / __proto__ type key har jagah reject.
+ * Har field ka type + length alag se check hota hai. */
+function hasBadKeys(v, depth) {
+  if (depth > 6) return true;
+  if (Array.isArray(v)) return v.some(x => hasBadKeys(x, depth + 1));
+  if (v && typeof v === "object") {
+    for (const k of Object.keys(v)) {
+      if (k.startsWith("$") || k.includes(".") || k.includes("\0") ||
+          k === "__proto__" || k === "constructor" || k === "prototype") return true;
+      if (hasBadKeys(v[k], depth + 1)) return true;
+    }
+  }
+  return false;
+}
+function isPlainObject(v) {
+  return !!v && typeof v === "object" && !Array.isArray(v) &&
+    Object.getPrototypeOf(v) === Object.prototype;
+}
+/* Query string ke key bhi saaf rakho: animeId[$ne] jaisi chaal reject. */
+function queryKeysOk(url) {
+  const seen = new Set();
+  for (const k of url.searchParams.keys()) {
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(k)) return false;
+    if (seen.has(k)) return false; // duplicate param bhi nahi
+    seen.add(k);
+  }
+  return true;
+}
+/* animeId: sirf number (Kitsu id) ya app ka fixed "custom". Object/array kabhi nahi. */
+function validAnimeId(v) {
+  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? String(v) : null;
+  if (typeof v !== "string") return null;
+  if (v === "custom") return "custom";
+  return /^\d{1,20}$/.test(v) ? v : null;
+}
 function pageParams(url) {
-  let limit = parseInt(url.searchParams.get("limit"), 10);
-  if (!Number.isFinite(limit) || limit < 1) limit = 50;   // default: purani app bhi chalegi
-  if (limit > 100) limit = 100;                            // cap: sab ek saath nahi
-  let offset = parseInt(url.searchParams.get("offset"), 10);
-  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const rawLimit = url.searchParams.get("limit");
+  const rawOffset = url.searchParams.get("offset");
+  // Strict int: "10abc", "1e3", "-5", {"$gt":..} sab reject (null = galat input)
+  if (rawLimit !== null && !/^\d{1,9}$/.test(rawLimit)) return null;
+  if (rawOffset !== null && !/^\d{1,9}$/.test(rawOffset)) return null;
+  let limit = rawLimit === null ? 50 : parseInt(rawLimit, 10);
+  if (limit < 1) limit = 50;          // default: purani app bhi chalegi
+  if (limit > 100) limit = 100;       // cap: sab ek saath nahi
+  let offset = rawOffset === null ? 0 : parseInt(rawOffset, 10);
+  if (offset > 1000000) offset = 1000000;
   return { limit, offset };
 }
 
@@ -245,16 +300,77 @@ async function readJSON(req) {
   if (!buf.length) return {};
   return JSON.parse(buf.toString("utf8"));
 }
-function isAdmin(req) {
-  if (!ADMIN_CODE) return false;
-  const given = String(req.headers["x-admin-code"] || "");
-  const a = Buffer.from(given), b = Buffer.from(ADMIN_CODE);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+/* ---------- v19 Argon2id + RBAC ----------
+ * hash-wasm: pure WebAssembly Argon2id, native build nahi chahiye,
+ * isliye Render free Node par npm install bina compile ke ho jata hai.
+ * Params OWASP ke aas-paas: m=19MiB, t=2, p=1 (free server par halka). */
+const ARGON_PARAMS = { parallelism: 1, iterations: 2, memorySize: 19456, hashLength: 32 };
+const PHC_RE = /^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]+={0,2}$/;
+let adminHash = null;     // Argon2id PHC string, ya null (set nahi)
+let uploaderHash = null;
+function validPhc(h) {
+  const m = PHC_RE.exec(String(h || ""));
+  if (!m) return false;
+  // Env trusted hai, phir bhi absurd params se server hang na ho
+  return +m[1] <= 262144 && +m[2] <= 10 && +m[3] <= 8;
 }
-function requireAdmin(req, res) {
-  if (!ADMIN_CODE) { send(req, res, 503, { error: "Server par ADMIN_CODE set nahi hai" }); return false; }
-  if (!isAdmin(req)) { send(req, res, 401, { error: "Admin code galat hai" }); return false; }
-  return true;
+async function hashCode(code) {
+  const { argon2id } = require("hash-wasm");
+  return argon2id(Object.assign({}, ARGON_PARAMS, {
+    password: code, salt: crypto.randomBytes(16), outputType: "encoded"
+  }));
+}
+async function initAuth() {
+  if (ADMIN_CODE_HASH_ENV) {
+    if (validPhc(ADMIN_CODE_HASH_ENV)) adminHash = ADMIN_CODE_HASH_ENV;
+    else console.error("ADMIN_CODE_HASH sahi Argon2id PHC nahi hai — admin band rahega (fail-closed)");
+  } else if (ADMIN_CODE_PLAIN) {
+    adminHash = await hashCode(ADMIN_CODE_PLAIN); // legacy: startup par hash, plaintext khatam
+  }
+  if (UPLOADER_CODE_HASH_ENV) {
+    if (validPhc(UPLOADER_CODE_HASH_ENV)) uploaderHash = UPLOADER_CODE_HASH_ENV;
+    else console.error("UPLOADER_CODE_HASH sahi Argon2id PHC nahi hai — uploader band rahega");
+  } else if (UPLOADER_CODE_PLAIN) {
+    uploaderHash = await hashCode(UPLOADER_CODE_PLAIN);
+  }
+  ADMIN_CODE_PLAIN = ""; UPLOADER_CODE_PLAIN = "";
+  ADMIN_CODE_HASH_ENV = ""; UPLOADER_CODE_HASH_ENV = "";
+  console.log("Auth: Argon2id | admin=" + (adminHash ? "set" : "nahi") +
+    " | uploader=" + (uploaderHash ? "set" : "nahi"));
+}
+async function verifyCode(code, hash) {
+  if (!hash || typeof code !== "string" || !code || code.length > 256) return false;
+  try {
+    const { argon2Verify } = require("hash-wasm");
+    return await argon2Verify({ password: code, hash });
+  } catch (e) { return false; }
+}
+/* Role: admin (upload+delete) > uploader (sirf upload) > viewer (sirf dekhna).
+   Bina code / galat code = viewer. Code kabhi log/response me nahi jata. */
+async function roleForCode(code) {
+  if (typeof code !== "string" || !code || code.length > 256) return "viewer";
+  if (await verifyCode(code, adminHash)) return "admin";
+  if (await verifyCode(code, uploaderHash)) return "uploader";
+  return "viewer";
+}
+function requestCode(req) {
+  const h = req.headers["x-admin-code"];
+  return typeof h === "string" && h.length <= 256 ? h : "";
+}
+async function requireRole(req, res, allowed) {
+  const configured = allowed.includes("admin") && adminHash ||
+    allowed.includes("uploader") && uploaderHash;
+  if (!configured) {
+    send(req, res, 503, { error: "Server par admin code set nahi hai" });
+    return null;
+  }
+  const role = await roleForCode(requestCode(req));
+  if (!allowed.includes(role)) {
+    send(req, res, role === "viewer" ? 401 : 403,
+      { error: role === "viewer" ? "Code galat hai" : "Is role ko ye permission nahi hai" });
+    return null;
+  }
+  return role;
 }
 function cloudinarySign(params) {
   const toSign = Object.keys(params).sort()
@@ -288,13 +404,22 @@ const server = http.createServer(async (req, res) => {
         mongoError: mongoError || undefined,
         videoStorage: cloudinaryOn ? "cloudinary" : "local-test-mode",
         cache: cacheMode(),
-        adminConfigured: !!ADMIN_CODE
+        adminConfigured: !!adminHash,
+        uploaderConfigured: !!uploaderHash,
+        auth: "argon2id",
+        roles: ["viewer", "uploader", "admin"]
       });
     }
 
     if (req.method === "GET" && p === "/api/episodes") {
-      const animeId = url.searchParams.get("animeId");
-      const { limit, offset } = pageParams(url);
+      if (!queryKeysOk(url)) return send(req, res, 400, { error: "Galat query" });
+      const rawAnimeId = url.searchParams.get("animeId");
+      const animeId = rawAnimeId === null ? null : validAnimeId(rawAnimeId);
+      if (rawAnimeId !== null && animeId === null)
+        return send(req, res, 400, { error: "Galat animeId" });
+      const pp = pageParams(url);
+      if (!pp) return send(req, res, 400, { error: "Galat limit/offset" });
+      const { limit, offset } = pp;
       // Har page ka alag cache key; upload/delete par saare page saaf
       // (cacheInvalidateEpisodes prefix se sab hata deta hai).
       const cacheKey = "ankototv:episodes:" + (animeId ? String(animeId) : "all") +
@@ -311,9 +436,23 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, body, { "X-Cache": "MISS" });
     }
 
+    // RBAC: code bhejo, role pao. Galat/bina code = viewer. Kuch leak nahi hota.
+    if (req.method === "POST" && p === "/api/auth/role") {
+      const b = await readJSON(req).catch(() => null);
+      if (!isPlainObject(b) || hasBadKeys(b, 0) ||
+          Object.keys(b).some(k => k !== "code") ||
+          (b.code !== undefined && typeof b.code !== "string"))
+        return send(req, res, 400, { error: "Galat request" });
+      const role = await roleForCode(b.code || "");
+      return send(req, res, 200, {
+        role,
+        permissions: { upload: role !== "viewer", delete: role === "admin" }
+      });
+    }
+
     // App ko Cloudinary par seedha upload karne ki permission (signature).
     if (req.method === "POST" && p === "/api/sign-upload") {
-      if (!requireAdmin(req, res)) return;
+      if (!await requireRole(req, res, ["admin", "uploader"])) return;
       if (!cloudinaryOn) return send(req, res, 200, { mode: "local" });
       const timestamp = Math.floor(Date.now() / 1000);
       const folder = "ankototv";
@@ -326,7 +465,8 @@ const server = http.createServer(async (req, res) => {
 
     // Local test mode: raw file body. Production (Render) me Cloudinary use hota hai.
     if (req.method === "PUT" && p === "/api/local-upload") {
-      if (!requireAdmin(req, res)) return;
+      if (!await requireRole(req, res, ["admin", "uploader"])) return;
+      if (!queryKeysOk(url)) return send(req, res, 400, { error: "Galat query" });
       if (cloudinaryOn) return send(req, res, 400, { error: "Cloudinary mode on hai" });
       const name = (url.searchParams.get("name") || "video.mp4")
         .replace(/[^A-Za-z0-9._-]/g, "_").slice(-80);
@@ -368,23 +508,49 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && p === "/api/episodes") {
-      if (!requireAdmin(req, res)) return;
-      const b = await readJSON(req);
-      const kind = ["video", "direct", "telegram"].includes(b.kind) ? b.kind : "direct";
-      const epUrl = String(b.url || "").trim();
-      if (!/^https?:\/\//i.test(epUrl) || epUrl.length > MAX_LINK_LEN) {
+      if (!await requireRole(req, res, ["admin", "uploader"])) return;
+      const b = await readJSON(req).catch(() => null);
+      const FIELDS = ["animeId", "animeTitle", "name", "kind", "url", "publicId", "size"];
+      if (!isPlainObject(b) || hasBadKeys(b, 0) ||
+          Object.keys(b).some(k => !FIELDS.includes(k)))
+        return send(req, res, 400, { error: "Galat data" });
+      const animeId = b.animeId === undefined ? "custom" : validAnimeId(b.animeId);
+      if (animeId === null) return send(req, res, 400, { error: "Galat animeId" });
+      if (b.kind !== undefined && !["video", "direct", "telegram"].includes(b.kind))
+        return send(req, res, 400, { error: "Galat kind" });
+      const kind = b.kind || "direct";
+      if (typeof b.url !== "string" || b.url.length > MAX_LINK_LEN)
+        return send(req, res, 400, { error: "Sahi link daalo (https:// se shuru)" });
+      const epUrl = b.url.trim();
+      let parsedUrl = null;
+      try { parsedUrl = new URL(epUrl); } catch (e) { /* neeche reject */ }
+      if (!parsedUrl || !["http:", "https:"].includes(parsedUrl.protocol) ||
+          !parsedUrl.hostname || parsedUrl.username || parsedUrl.password) {
         return send(req, res, 400, { error: "Sahi link daalo (https:// se shuru)" });
       }
-      if (kind === "telegram" && !/(t\.me|telegram\.me)/i.test(epUrl)) {
+      if (kind === "telegram" &&
+          !/(^|\.)(t\.me|telegram\.me)$/i.test(parsedUrl.hostname)) {
         return send(req, res, 400, { error: "Ye Telegram link nahi lag raha" });
       }
+      for (const f of ["animeTitle", "name"]) {
+        if (b[f] !== undefined && (typeof b[f] !== "string" || b[f].length > 200))
+          return send(req, res, 400, { error: "Galat " + f });
+      }
+      if (b.publicId !== undefined && b.publicId !== null &&
+          (typeof b.publicId !== "string" || b.publicId.length > 300 ||
+           !/^[A-Za-z0-9_:\/.\-]+$/.test(b.publicId)))
+        return send(req, res, 400, { error: "Galat publicId" });
+      if (b.size !== undefined &&
+          (typeof b.size !== "number" || !Number.isFinite(b.size) ||
+           b.size < 0 || b.size > 10737418240))
+        return send(req, res, 400, { error: "Galat size" });
       const ep = await addEpisode({
-        animeId: String(b.animeId || "custom").slice(0, 64),
-        animeTitle: String(b.animeTitle || "").slice(0, 200),
-        name: String(b.name || "Episode").slice(0, 200),
+        animeId,
+        animeTitle: b.animeTitle || "",
+        name: b.name || "Episode",
         kind, url: epUrl,
-        publicId: b.publicId ? String(b.publicId).slice(0, 300) : null,
-        size: Number(b.size) || 0
+        publicId: b.publicId || null,
+        size: b.size || 0
       });
       await cacheInvalidateEpisodes(); // naya episode turant dikhe
       return send(req, res, 201, { episode: ep });
@@ -392,7 +558,7 @@ const server = http.createServer(async (req, res) => {
 
     const del = /^\/api\/episodes\/([A-Za-z0-9_-]+)$/.exec(p);
     if (req.method === "DELETE" && del) {
-      if (!requireAdmin(req, res)) return;
+      if (!await requireRole(req, res, ["admin"])) return; // delete sirf admin
       const ep = await deleteEpisode(del[1]);
       if (!ep) return send(req, res, 404, { error: "Episode nahi mila" });
       if (ep.publicId && cloudinaryOn && !ep.publicId.startsWith("local:")) {
@@ -408,12 +574,12 @@ const server = http.createServer(async (req, res) => {
     return send(req, res, 404, { error: "Rasta nahi mila" });
   } catch (e) {
     console.error(e);
-    return send(req, res, 500, { error: "Server problem: " + (e.message || e) });
+    return send(req, res, 500, { error: "Server problem, phir try karo" });
   }
 });
 
 initRedis();
-initMongo().then(() => {
+Promise.all([initAuth(), initMongo()]).then(() => {
   server.listen(PORT, () => {
     console.log("An!kotoTv server port " + PORT +
       " | db=" + (mongoColl ? "mongodb" : "memory") +

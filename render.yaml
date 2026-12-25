@@ -7,7 +7,13 @@ services:
     startCommand: npm start
     healthCheckPath: /
     envVars:
+      - key: ADMIN_CODE_HASH
+        sync: false
       - key: ADMIN_CODE
+        sync: false
+      - key: UPLOADER_CODE_HASH
+        sync: false
+      - key: UPLOADER_CODE
         sync: false
       - key: MONGO_URI
         sync: false
