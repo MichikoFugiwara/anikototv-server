@@ -175,3 +175,13 @@ UPLOADER_CODE_HASH
 UPLOADER_CODE
 ```
 ⚠️ Code/hash ki value chat ya GitHub me kabhi mat bhejna, sirf Render me.
+
+
+## Rate limiting (v20): bots rok
+- Per-IP fixed window: reads (episode list/root) **300/min**, auth role check **10/min**, upload/delete/sign **30/min**, video files **600/min**. OPTIONS par limit nahi.
+- **5 galat code / 10 minute** par auth 10 minute ke liye block (sahi code bhi tab tak nahi chalega); sahi code par ginti saaf ho jati hai.
+- Argon2id verify ek saath max **2** (queue 8), zyada par 429 — bot CPU kha kar server band nahi kar sakta.
+- Limit cross = **429** `Too many requests, please wait a bit` + `Retry-After` + `RateLimit-Limit/Remaining/Reset` headers.
+- Counter Redis me rehta hai (REDIS_URL ho to), warna server memory me. IP seedha store nahi hota, sirf uska hash key me jata hai.
+- Ek hi ghar/office Wi-Fi (NAT) ke peeche kai log ek IP share karte hain — isliye read limit generous rakhi hai taaki asli user na phanse.
+- Limit badalni ho to Render env: `RL_READ_PER_MIN`, `RL_AUTH_PER_MIN`, `RL_MUTATE_PER_MIN`, `RL_FILES_PER_MIN`, `RL_AUTH_FAIL_MAX` (number, per minute).

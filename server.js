@@ -12,6 +12,10 @@
  *   memory me hash ho jata hai, plaintext compare/store nahi hota).
  *   RBAC: viewer=dekhna, uploader=upload (delete nahi), admin=upload+delete.
  *   NoSQL injection rok: $/dot wale key, galat type, object query me kabhi nahi.
+ * v20 rate limiting: per-IP fixed window (Redis ho to wahi, warna memory).
+ *   reads 300/min, auth role check 10/min, mutations 30/min, video files
+ *   600/min; 5 galat code / 10 min par auth 10 min block; Argon2 verify
+ *   ek saath max 2 (CPU mehenga hai). 429 + Retry-After + RateLimit headers.
  */
 const http = require("http");
 const fs = require("fs");
@@ -239,6 +243,122 @@ async function cacheInvalidateEpisodes() {
   }
 }
 
+
+/* ---------------- v20 rate limiting (bots rok) ----------------
+ * Per-IP fixed window. Redis ready ho to counter Redis me (restart par bhi
+ * bacha rehta hai, free Upstash par har request 1 chhoti command), warna
+ * in-memory. IP seedha store/log nahi hota — sirf uska chhota hash key me.
+ * Limits env se badal sakte hain (test ke liye bhi): RL_READ_PER_MIN,
+ * RL_AUTH_PER_MIN, RL_MUTATE_PER_MIN, RL_FILES_PER_MIN.
+ * Dhyaan: ek hi ghar/office/NAT ke peeche kai log ek IP share karte hain,
+ * isliye read limit jaan-bujh kar generous (300/min) rakhi hai. */
+function rlLimit(name, def) {
+  const n = parseInt(process.env[name] || "", 10);
+  return Number.isFinite(n) && n > 0 ? n : def;
+}
+const RL = {
+  read:   { limit: rlLimit("RL_READ_PER_MIN", 300),   windowMs: 60 * 1000 },
+  auth:   { limit: rlLimit("RL_AUTH_PER_MIN", 10),    windowMs: 60 * 1000 },
+  mutate: { limit: rlLimit("RL_MUTATE_PER_MIN", 30),  windowMs: 60 * 1000 },
+  files:  { limit: rlLimit("RL_FILES_PER_MIN", 600),  windowMs: 60 * 1000 }
+};
+const AUTH_FAIL_MAX = rlLimit("RL_AUTH_FAIL_MAX", 5);        // galat code
+const AUTH_FAIL_WINDOW_MS = 10 * 60 * 1000;                  // 10 minute me
+const rlMemory = new Map(); // key -> { count, resetAt }
+function clientIp(req) {
+  /* Render proxy ke peeche asli IP X-Forwarded-For ke pehle hop me aata hai.
+     Sirf valid IP shape hi lo; warna socket address. (Server seedha expose
+     ho to XFF spoof ho sakta hai — Render par proxy hi ekmatra rasta hai.) */
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(xff) || /^[0-9a-fA-F:]{2,45}$/.test(xff)) return xff;
+  return String((req.socket && req.socket.remoteAddress) || "unknown");
+}
+function rlKey(bucket, ip, windowMs) {
+  const win = Math.floor(Date.now() / windowMs);
+  const h = crypto.createHash("sha256").update(ip).digest("hex").slice(0, 16);
+  return "ankototv:rl:" + bucket + ":" + h + ":" + win;
+}
+const RL_LUA = "local c=redis.call('INCR',KEYS[1]) " +
+  "if c==1 then redis.call('PEXPIRE',KEYS[1],ARGV[1]) end " +
+  "return {c, redis.call('PTTL',KEYS[1])}";
+async function rlHit(bucket, ip, limit, windowMs) {
+  const key = rlKey(bucket, ip, windowMs);
+  const resetAt = (Math.floor(Date.now() / windowMs) + 1) * windowMs;
+  let count = null, ttlMs = resetAt - Date.now();
+  if (redisClient && redisReady) {
+    try {
+      const r = await withTimeout(redisClient.eval(RL_LUA, 1, key, windowMs), 800);
+      count = Number(r[0]); if (Number(r[1]) > 0) ttlMs = Number(r[1]);
+    } catch (e) { count = null; /* memory fallback */ }
+  }
+  if (count === null) {
+    const now = Date.now();
+    let e = rlMemory.get(key);
+    if (!e || e.resetAt <= now) { e = { count: 0, resetAt }; rlMemory.set(key, e); }
+    e.count++; count = e.count; ttlMs = e.resetAt - now;
+    if (rlMemory.size > 10000) { // purane window saaf, memory na phoole
+      for (const [k, v] of rlMemory) if (v.resetAt <= now) rlMemory.delete(k);
+    }
+  }
+  return { count, limit, remaining: Math.max(0, limit - count),
+           resetSec: Math.max(1, Math.ceil(ttlMs / 1000)),
+           allowed: count <= limit };
+}
+async function rlPeek(bucket, ip, windowMs) {
+  const key = rlKey(bucket, ip, windowMs);
+  const resetAt = (Math.floor(Date.now() / windowMs) + 1) * windowMs;
+  if (redisClient && redisReady) {
+    try {
+      const r = await withTimeout(redisClient.eval(
+        "return {redis.call('GET',KEYS[1]) or '0', redis.call('PTTL',KEYS[1])}", 1, key), 800);
+      return { count: Number(r[0]) || 0,
+               resetSec: Math.max(1, Math.ceil((Number(r[1]) > 0 ? Number(r[1]) : resetAt - Date.now()) / 1000)) };
+    } catch (e) { /* memory fallback */ }
+  }
+  const e = rlMemory.get(key);
+  if (!e || e.resetAt <= Date.now()) return { count: 0, resetSec: Math.ceil((resetAt - Date.now()) / 1000) };
+  return { count: e.count, resetSec: Math.max(1, Math.ceil((e.resetAt - Date.now()) / 1000)) };
+}
+async function rlClear(bucket, ip, windowMs) {
+  const key = rlKey(bucket, ip, windowMs);
+  rlMemory.delete(key);
+  if (redisClient && redisReady) {
+    try { await withTimeout(redisClient.del(key), 800); } catch (e) {}
+  }
+}
+function rlHeaders(r) {
+  return { "RateLimit-Limit": String(r.limit),
+           "RateLimit-Remaining": String(r.remaining),
+           "RateLimit-Reset": String(r.resetSec) };
+}
+function send429(req, res, r) {
+  res._rlHeaders = Object.assign(rlHeaders(r), { "Retry-After": String(r.resetSec) });
+  return send(req, res, 429, {
+    error: "Too many requests, please wait a bit", retryAfter: r.resetSec
+  });
+}
+/* Request ke type ke hisaab se bucket chuno. OPTIONS (CORS preflight) aur
+   video range streaming par sakht limit nahi. */
+function rlBucketFor(req, p) {
+  if (req.method === "OPTIONS") return null;
+  if (req.method === "GET" && p.startsWith("/files/")) return "files";
+  if (req.method === "POST" && p === "/api/auth/role") return "auth";
+  if (["POST", "PUT", "DELETE"].includes(req.method)) return "mutate";
+  return "read";
+}
+/* Galat code ki ginti: AUTH_FAIL_MAX galti / 10 min = auth block.
+   Sahi code par ginti saaf ho jati hai (asli user phas nahi jata). */
+async function authBlocked(req) {
+  const peek = await rlPeek("authfail", clientIp(req), AUTH_FAIL_WINDOW_MS);
+  return peek.count >= AUTH_FAIL_MAX ? peek : null;
+}
+async function noteAuthFailure(req) {
+  await rlHit("authfail", clientIp(req), AUTH_FAIL_MAX, AUTH_FAIL_WINDOW_MS);
+}
+async function noteAuthSuccess(req) {
+  await rlClear("authfail", clientIp(req), AUTH_FAIL_WINDOW_MS);
+}
+
 /* ---------------- helpers ---------------- */
 /* v16 Brotli/gzip compression (sirf JSON responses ke liye).
    Accept-Encoding: br -> Brotli (quality 5), warna gzip, warna identity.
@@ -264,7 +384,7 @@ function send(req, res, code, obj, extraHeaders) {
     "Access-Control-Allow-Headers": "Content-Type, x-admin-code",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Vary": "Accept-Encoding"
-  }, extraHeaders || {});
+  }, (res && res._rlHeaders) || {}, extraHeaders || {});
   const enc = body.length >= COMPRESS_MIN_BYTES ? acceptedEncoding(req) : null;
   if (enc) {
     try {
@@ -347,11 +467,32 @@ async function verifyCode(code, hash) {
 }
 /* Role: admin (upload+delete) > uploader (sirf upload) > viewer (sirf dekhna).
    Bina code / galat code = viewer. Code kabhi log/response me nahi jata. */
+/* Argon2id verify CPU-mehenga hai (19MiB): ek saath max 2, queue max 8,
+   usse zyada par 429 — bot CPU kha kar server band nahi kar sakta. */
+let authActive = 0;
+const authQueue = [];
+function withAuthSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      authActive++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        authActive--;
+        const next = authQueue.shift();
+        if (next) next();
+      });
+    };
+    if (authActive < 2) run();
+    else if (authQueue.length < 8) authQueue.push(run);
+    else { const e = new Error("auth busy"); e.rateLimited = true; reject(e); }
+  });
+}
 async function roleForCode(code) {
   if (typeof code !== "string" || !code || code.length > 256) return "viewer";
-  if (await verifyCode(code, adminHash)) return "admin";
-  if (await verifyCode(code, uploaderHash)) return "uploader";
-  return "viewer";
+  return withAuthSlot(async () => {
+    if (await verifyCode(code, adminHash)) return "admin";
+    if (await verifyCode(code, uploaderHash)) return "uploader";
+    return "viewer";
+  });
 }
 function requestCode(req) {
   const h = req.headers["x-admin-code"];
@@ -364,12 +505,27 @@ async function requireRole(req, res, allowed) {
     send(req, res, 503, { error: "Admin code is not set on the server" });
     return null;
   }
-  const role = await roleForCode(requestCode(req));
+  const blocked = await authBlocked(req);
+  if (blocked) {
+    send429(req, res, { limit: AUTH_FAIL_MAX, remaining: 0, resetSec: blocked.resetSec });
+    return null;
+  }
+  let role;
+  try { role = await roleForCode(requestCode(req)); }
+  catch (e) {
+    if (e && e.rateLimited) {
+      send429(req, res, { limit: RL.auth.limit, remaining: 0, resetSec: 5 });
+      return null;
+    }
+    throw e;
+  }
   if (!allowed.includes(role)) {
+    if (role === "viewer") await noteAuthFailure(req);
     send(req, res, role === "viewer" ? 401 : 403,
       { error: role === "viewer" ? "Wrong code" : "This role does not have permission for that" });
     return null;
   }
+  await noteAuthSuccess(req);
   return role;
 }
 function cloudinarySign(params) {
@@ -397,6 +553,15 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "OPTIONS") return send(req, res, 200, { ok: true });
 
+    // v20 rate limit: har bucket per-IP. Limit cross = 429 + Retry-After.
+    const bucket = rlBucketFor(req, p);
+    if (bucket) {
+      const conf = RL[bucket];
+      const r = await rlHit(bucket, clientIp(req), conf.limit, conf.windowMs);
+      res._rlHeaders = rlHeaders(r);
+      if (!r.allowed) return send429(req, res, r);
+    }
+
     if (req.method === "GET" && p === "/") {
       return send(req, res, 200, {
         ok: true, app: "An!kotoTv server",
@@ -407,7 +572,9 @@ const server = http.createServer(async (req, res) => {
         adminConfigured: !!adminHash,
         uploaderConfigured: !!uploaderHash,
         auth: "argon2id",
-        roles: ["viewer", "uploader", "admin"]
+        roles: ["viewer", "uploader", "admin"],
+        rateLimit: { read: RL.read.limit, auth: RL.auth.limit,
+                     mutate: RL.mutate.limit, perMinute: true }
       });
     }
 
@@ -443,7 +610,23 @@ const server = http.createServer(async (req, res) => {
           Object.keys(b).some(k => k !== "code") ||
           (b.code !== undefined && typeof b.code !== "string"))
         return send(req, res, 400, { error: "Invalid request" });
-      const role = await roleForCode(b.code || "");
+      const code = b.code || "";
+      if (code) {
+        const blocked = await authBlocked(req);
+        if (blocked) return send429(req, res,
+          { limit: AUTH_FAIL_MAX, remaining: 0, resetSec: blocked.resetSec });
+      }
+      let role;
+      try { role = await roleForCode(code); }
+      catch (e) {
+        if (e && e.rateLimited) return send429(req, res,
+          { limit: RL.auth.limit, remaining: 0, resetSec: 5 });
+        throw e;
+      }
+      if (code) {
+        if (role === "viewer") await noteAuthFailure(req);
+        else await noteAuthSuccess(req);
+      }
       return send(req, res, 200, {
         role,
         permissions: { upload: role !== "viewer", delete: role === "admin" }
