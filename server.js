@@ -58,15 +58,34 @@ function cleanEpisode(e) {
   };
 }
 
-async function listEpisodes(animeId) {
+/* v15 pagination: ek hi Mongo query ($facet) me page + total —
+   count ke liye alag query (N+1 jaisa extra round-trip) nahi. */
+async function listEpisodesPage(animeId, limit, offset) {
   const q = animeId ? { animeId: String(animeId) } : {};
   if (mongoColl) {
-    const docs = await mongoColl.find(q).sort({ createdAt: -1 }).limit(500).toArray();
-    return docs.map(cleanEpisode);
+    const [facet] = await mongoColl.aggregate([
+      { $match: q },
+      { $sort: { createdAt: -1 } },
+      { $facet: {
+          page: [{ $skip: offset }, { $limit: limit }],
+          total: [{ $count: "n" }]
+        } }
+    ]).toArray();
+    const total = facet && facet.total[0] ? facet.total[0].n : 0;
+    return { episodes: (facet ? facet.page : []).map(cleanEpisode), total };
   }
-  return memoryEpisodes
+  const all = memoryEpisodes
     .filter(e => !animeId || String(e.animeId) === String(animeId))
-    .slice().sort((a, b) => b.createdAt - a.createdAt).map(cleanEpisode);
+    .slice().sort((a, b) => b.createdAt - a.createdAt);
+  return { episodes: all.slice(offset, offset + limit).map(cleanEpisode), total: all.length };
+}
+function pageParams(url) {
+  let limit = parseInt(url.searchParams.get("limit"), 10);
+  if (!Number.isFinite(limit) || limit < 1) limit = 50;   // default: purani app bhi chalegi
+  if (limit > 100) limit = 100;                            // cap: sab ek saath nahi
+  let offset = parseInt(url.searchParams.get("offset"), 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  return { limit, offset };
 }
 
 async function addEpisode(ep) {
@@ -241,15 +260,21 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && p === "/api/episodes") {
       const animeId = url.searchParams.get("animeId");
-      const cacheKey = "ankototv:episodes:" + (animeId ? String(animeId) : "all");
+      const { limit, offset } = pageParams(url);
+      // Har page ka alag cache key; upload/delete par saare page saaf
+      // (cacheInvalidateEpisodes prefix se sab hata deta hai).
+      const cacheKey = "ankototv:episodes:" + (animeId ? String(animeId) : "all") +
+        ":" + limit + ":" + offset;
       const cached = await cacheGet(cacheKey);
-      if (cached) return send(res, 200, { episodes: cached }, { "X-Cache": "HIT" });
-      const episodes = await listEpisodes(animeId);
+      if (cached) return send(res, 200, cached, { "X-Cache": "HIT" });
+      const { episodes, total } = await listEpisodesPage(animeId, limit, offset);
+      const body = { episodes, total, limit, offset,
+                     hasMore: offset + episodes.length < total };
       // Mongo fail hone par khaali list ko sach maan kar cache mat karo.
       if (!(MONGO_URI && !mongoColl && episodes.length === 0)) {
-        await cacheSet(cacheKey, episodes);
+        await cacheSet(cacheKey, body);
       }
-      return send(res, 200, { episodes }, { "X-Cache": "MISS" });
+      return send(res, 200, body, { "X-Cache": "MISS" });
     }
 
     // App ko Cloudinary par seedha upload karne ki permission (signature).
