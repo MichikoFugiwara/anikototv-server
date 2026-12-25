@@ -11,6 +11,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 
 const PORT = process.env.PORT || 10000;
 const ADMIN_CODE = process.env.ADMIN_CODE || "";
@@ -184,14 +185,47 @@ async function cacheInvalidateEpisodes() {
 }
 
 /* ---------------- helpers ---------------- */
-function send(res, code, obj, extraHeaders) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, Object.assign({
+/* v16 Brotli/gzip compression (sirf JSON responses ke liye).
+   Accept-Encoding: br -> Brotli (quality 5), warna gzip, warna identity.
+   Chhoti body (<256 B) ya compression se badi ho jaye to identity hi bhejo.
+   Video file streaming (/files/) isse bilkul alag hai — range responses
+   kabhi compress nahi hote. */
+const COMPRESS_MIN_BYTES = 256;
+function acceptedEncoding(req) {
+  const ae = String((req && req.headers && req.headers["accept-encoding"]) || "").toLowerCase();
+  const ok = (name) => {
+    const m = new RegExp("(?:^|,)\\s*" + name + "\\s*(?:;\\s*q=([0-9.]+))?").exec(ae);
+    return !!m && (m[1] === undefined || parseFloat(m[1]) > 0);
+  };
+  if (ok("br")) return "br";
+  if (ok("gzip")) return "gzip";
+  return null;
+}
+function send(req, res, code, obj, extraHeaders) {
+  let body = Buffer.from(JSON.stringify(obj), "utf8");
+  const headers = Object.assign({
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "Content-Type, x-admin-code",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS"
-  }, extraHeaders || {}));
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Vary": "Accept-Encoding"
+  }, extraHeaders || {});
+  const enc = body.length >= COMPRESS_MIN_BYTES ? acceptedEncoding(req) : null;
+  if (enc) {
+    try {
+      const packed = enc === "br"
+        ? zlib.brotliCompressSync(body, { params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+            [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.length } })
+        : zlib.gzipSync(body, { level: 6 });
+      if (packed.length < body.length) {
+        body = packed;
+        headers["Content-Encoding"] = enc;
+      }
+    } catch (e) { /* compression fail ho to identity hi sahi */ }
+  }
+  headers["Content-Length"] = body.length;
+  res.writeHead(code, headers);
   res.end(body);
 }
 function readBody(req, limit) {
@@ -218,8 +252,8 @@ function isAdmin(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 function requireAdmin(req, res) {
-  if (!ADMIN_CODE) { send(res, 503, { error: "Server par ADMIN_CODE set nahi hai" }); return false; }
-  if (!isAdmin(req)) { send(res, 401, { error: "Admin code galat hai" }); return false; }
+  if (!ADMIN_CODE) { send(req, res, 503, { error: "Server par ADMIN_CODE set nahi hai" }); return false; }
+  if (!isAdmin(req)) { send(req, res, 401, { error: "Admin code galat hai" }); return false; }
   return true;
 }
 function cloudinarySign(params) {
@@ -245,10 +279,10 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   const p = url.pathname;
   try {
-    if (req.method === "OPTIONS") return send(res, 200, { ok: true });
+    if (req.method === "OPTIONS") return send(req, res, 200, { ok: true });
 
     if (req.method === "GET" && p === "/") {
-      return send(res, 200, {
+      return send(req, res, 200, {
         ok: true, app: "An!kotoTv server",
         db: mongoColl ? "mongodb" : (MONGO_URI ? "mongodb-error" : "memory-test-mode"),
         mongoError: mongoError || undefined,
@@ -266,7 +300,7 @@ const server = http.createServer(async (req, res) => {
       const cacheKey = "ankototv:episodes:" + (animeId ? String(animeId) : "all") +
         ":" + limit + ":" + offset;
       const cached = await cacheGet(cacheKey);
-      if (cached) return send(res, 200, cached, { "X-Cache": "HIT" });
+      if (cached) return send(req, res, 200, cached, { "X-Cache": "HIT" });
       const { episodes, total } = await listEpisodesPage(animeId, limit, offset);
       const body = { episodes, total, limit, offset,
                      hasMore: offset + episodes.length < total };
@@ -274,17 +308,17 @@ const server = http.createServer(async (req, res) => {
       if (!(MONGO_URI && !mongoColl && episodes.length === 0)) {
         await cacheSet(cacheKey, body);
       }
-      return send(res, 200, body, { "X-Cache": "MISS" });
+      return send(req, res, 200, body, { "X-Cache": "MISS" });
     }
 
     // App ko Cloudinary par seedha upload karne ki permission (signature).
     if (req.method === "POST" && p === "/api/sign-upload") {
       if (!requireAdmin(req, res)) return;
-      if (!cloudinaryOn) return send(res, 200, { mode: "local" });
+      if (!cloudinaryOn) return send(req, res, 200, { mode: "local" });
       const timestamp = Math.floor(Date.now() / 1000);
       const folder = "ankototv";
       const signature = cloudinarySign({ folder, timestamp });
-      return send(res, 200, {
+      return send(req, res, 200, {
         mode: "cloudinary", cloudName: CLD_NAME, apiKey: CLD_KEY,
         timestamp, folder, signature
       });
@@ -293,7 +327,7 @@ const server = http.createServer(async (req, res) => {
     // Local test mode: raw file body. Production (Render) me Cloudinary use hota hai.
     if (req.method === "PUT" && p === "/api/local-upload") {
       if (!requireAdmin(req, res)) return;
-      if (cloudinaryOn) return send(res, 400, { error: "Cloudinary mode on hai" });
+      if (cloudinaryOn) return send(req, res, 400, { error: "Cloudinary mode on hai" });
       const name = (url.searchParams.get("name") || "video.mp4")
         .replace(/[^A-Za-z0-9._-]/g, "_").slice(-80);
       fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -302,7 +336,7 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(path.join(UPLOAD_DIR, file), buf);
       const host = req.headers.host || ("localhost:" + PORT);
       const proto = req.headers["x-forwarded-proto"] || "http";
-      return send(res, 200, {
+      return send(req, res, 200, {
         url: proto + "://" + host + "/files/" + file,
         publicId: "local:" + file, size: buf.length
       });
@@ -311,7 +345,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p.startsWith("/files/")) {
       const file = path.basename(decodeURIComponent(p.slice(7)));
       const fp = path.join(UPLOAD_DIR, file);
-      if (!fs.existsSync(fp)) return send(res, 404, { error: "file nahi mili" });
+      if (!fs.existsSync(fp)) return send(req, res, 404, { error: "file nahi mili" });
       const stat = fs.statSync(fp);
       const type = file.endsWith(".webm") ? "video/webm" : "video/mp4";
       const range = req.headers.range;
@@ -339,10 +373,10 @@ const server = http.createServer(async (req, res) => {
       const kind = ["video", "direct", "telegram"].includes(b.kind) ? b.kind : "direct";
       const epUrl = String(b.url || "").trim();
       if (!/^https?:\/\//i.test(epUrl) || epUrl.length > MAX_LINK_LEN) {
-        return send(res, 400, { error: "Sahi link daalo (https:// se shuru)" });
+        return send(req, res, 400, { error: "Sahi link daalo (https:// se shuru)" });
       }
       if (kind === "telegram" && !/(t\.me|telegram\.me)/i.test(epUrl)) {
-        return send(res, 400, { error: "Ye Telegram link nahi lag raha" });
+        return send(req, res, 400, { error: "Ye Telegram link nahi lag raha" });
       }
       const ep = await addEpisode({
         animeId: String(b.animeId || "custom").slice(0, 64),
@@ -353,14 +387,14 @@ const server = http.createServer(async (req, res) => {
         size: Number(b.size) || 0
       });
       await cacheInvalidateEpisodes(); // naya episode turant dikhe
-      return send(res, 201, { episode: ep });
+      return send(req, res, 201, { episode: ep });
     }
 
     const del = /^\/api\/episodes\/([A-Za-z0-9_-]+)$/.exec(p);
     if (req.method === "DELETE" && del) {
       if (!requireAdmin(req, res)) return;
       const ep = await deleteEpisode(del[1]);
-      if (!ep) return send(res, 404, { error: "Episode nahi mila" });
+      if (!ep) return send(req, res, 404, { error: "Episode nahi mila" });
       if (ep.publicId && cloudinaryOn && !ep.publicId.startsWith("local:")) {
         cloudinaryDestroy(ep.publicId).catch(() => {});
       }
@@ -368,13 +402,13 @@ const server = http.createServer(async (req, res) => {
         try { fs.unlinkSync(path.join(UPLOAD_DIR, path.basename(ep.publicId.slice(6)))); } catch (e) {}
       }
       await cacheInvalidateEpisodes(); // delete turant dikhe
-      return send(res, 200, { ok: true, deleted: ep.id });
+      return send(req, res, 200, { ok: true, deleted: ep.id });
     }
 
-    return send(res, 404, { error: "Rasta nahi mila" });
+    return send(req, res, 404, { error: "Rasta nahi mila" });
   } catch (e) {
     console.error(e);
-    return send(res, 500, { error: "Server problem: " + (e.message || e) });
+    return send(req, res, 500, { error: "Server problem: " + (e.message || e) });
   }
 });
 
