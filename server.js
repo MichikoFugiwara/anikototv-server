@@ -323,20 +323,20 @@ async function hashCode(code) {
 async function initAuth() {
   if (ADMIN_CODE_HASH_ENV) {
     if (validPhc(ADMIN_CODE_HASH_ENV)) adminHash = ADMIN_CODE_HASH_ENV;
-    else console.error("ADMIN_CODE_HASH sahi Argon2id PHC nahi hai — admin band rahega (fail-closed)");
+    else console.error("ADMIN_CODE_HASH is not a valid Argon2id PHC string — admin stays disabled (fail-closed)");
   } else if (ADMIN_CODE_PLAIN) {
     adminHash = await hashCode(ADMIN_CODE_PLAIN); // legacy: startup par hash, plaintext khatam
   }
   if (UPLOADER_CODE_HASH_ENV) {
     if (validPhc(UPLOADER_CODE_HASH_ENV)) uploaderHash = UPLOADER_CODE_HASH_ENV;
-    else console.error("UPLOADER_CODE_HASH sahi Argon2id PHC nahi hai — uploader band rahega");
+    else console.error("UPLOADER_CODE_HASH is not a valid Argon2id PHC string — uploader stays disabled");
   } else if (UPLOADER_CODE_PLAIN) {
     uploaderHash = await hashCode(UPLOADER_CODE_PLAIN);
   }
   ADMIN_CODE_PLAIN = ""; UPLOADER_CODE_PLAIN = "";
   ADMIN_CODE_HASH_ENV = ""; UPLOADER_CODE_HASH_ENV = "";
-  console.log("Auth: Argon2id | admin=" + (adminHash ? "set" : "nahi") +
-    " | uploader=" + (uploaderHash ? "set" : "nahi"));
+  console.log("Auth: Argon2id | admin=" + (adminHash ? "set" : "not set") +
+    " | uploader=" + (uploaderHash ? "set" : "not set"));
 }
 async function verifyCode(code, hash) {
   if (!hash || typeof code !== "string" || !code || code.length > 256) return false;
@@ -361,13 +361,13 @@ async function requireRole(req, res, allowed) {
   const configured = allowed.includes("admin") && adminHash ||
     allowed.includes("uploader") && uploaderHash;
   if (!configured) {
-    send(req, res, 503, { error: "Server par admin code set nahi hai" });
+    send(req, res, 503, { error: "Admin code is not set on the server" });
     return null;
   }
   const role = await roleForCode(requestCode(req));
   if (!allowed.includes(role)) {
     send(req, res, role === "viewer" ? 401 : 403,
-      { error: role === "viewer" ? "Code galat hai" : "Is role ko ye permission nahi hai" });
+      { error: role === "viewer" ? "Wrong code" : "This role does not have permission for that" });
     return null;
   }
   return role;
@@ -412,13 +412,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && p === "/api/episodes") {
-      if (!queryKeysOk(url)) return send(req, res, 400, { error: "Galat query" });
+      if (!queryKeysOk(url)) return send(req, res, 400, { error: "Invalid query" });
       const rawAnimeId = url.searchParams.get("animeId");
       const animeId = rawAnimeId === null ? null : validAnimeId(rawAnimeId);
       if (rawAnimeId !== null && animeId === null)
-        return send(req, res, 400, { error: "Galat animeId" });
+        return send(req, res, 400, { error: "Invalid animeId" });
       const pp = pageParams(url);
-      if (!pp) return send(req, res, 400, { error: "Galat limit/offset" });
+      if (!pp) return send(req, res, 400, { error: "Invalid limit/offset" });
       const { limit, offset } = pp;
       // Har page ka alag cache key; upload/delete par saare page saaf
       // (cacheInvalidateEpisodes prefix se sab hata deta hai).
@@ -442,7 +442,7 @@ const server = http.createServer(async (req, res) => {
       if (!isPlainObject(b) || hasBadKeys(b, 0) ||
           Object.keys(b).some(k => k !== "code") ||
           (b.code !== undefined && typeof b.code !== "string"))
-        return send(req, res, 400, { error: "Galat request" });
+        return send(req, res, 400, { error: "Invalid request" });
       const role = await roleForCode(b.code || "");
       return send(req, res, 200, {
         role,
@@ -466,8 +466,8 @@ const server = http.createServer(async (req, res) => {
     // Local test mode: raw file body. Production (Render) me Cloudinary use hota hai.
     if (req.method === "PUT" && p === "/api/local-upload") {
       if (!await requireRole(req, res, ["admin", "uploader"])) return;
-      if (!queryKeysOk(url)) return send(req, res, 400, { error: "Galat query" });
-      if (cloudinaryOn) return send(req, res, 400, { error: "Cloudinary mode on hai" });
+      if (!queryKeysOk(url)) return send(req, res, 400, { error: "Invalid query" });
+      if (cloudinaryOn) return send(req, res, 400, { error: "Cloudinary mode is on" });
       const name = (url.searchParams.get("name") || "video.mp4")
         .replace(/[^A-Za-z0-9._-]/g, "_").slice(-80);
       fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -485,7 +485,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p.startsWith("/files/")) {
       const file = path.basename(decodeURIComponent(p.slice(7)));
       const fp = path.join(UPLOAD_DIR, file);
-      if (!fs.existsSync(fp)) return send(req, res, 404, { error: "file nahi mili" });
+      if (!fs.existsSync(fp)) return send(req, res, 404, { error: "File not found" });
       const stat = fs.statSync(fp);
       const type = file.endsWith(".webm") ? "video/webm" : "video/mp4";
       const range = req.headers.range;
@@ -513,37 +513,37 @@ const server = http.createServer(async (req, res) => {
       const FIELDS = ["animeId", "animeTitle", "name", "kind", "url", "publicId", "size"];
       if (!isPlainObject(b) || hasBadKeys(b, 0) ||
           Object.keys(b).some(k => !FIELDS.includes(k)))
-        return send(req, res, 400, { error: "Galat data" });
+        return send(req, res, 400, { error: "Invalid data" });
       const animeId = b.animeId === undefined ? "custom" : validAnimeId(b.animeId);
-      if (animeId === null) return send(req, res, 400, { error: "Galat animeId" });
+      if (animeId === null) return send(req, res, 400, { error: "Invalid animeId" });
       if (b.kind !== undefined && !["video", "direct", "telegram"].includes(b.kind))
-        return send(req, res, 400, { error: "Galat kind" });
+        return send(req, res, 400, { error: "Invalid kind" });
       const kind = b.kind || "direct";
       if (typeof b.url !== "string" || b.url.length > MAX_LINK_LEN)
-        return send(req, res, 400, { error: "Sahi link daalo (https:// se shuru)" });
+        return send(req, res, 400, { error: "Enter a valid link (starting with https://)" });
       const epUrl = b.url.trim();
       let parsedUrl = null;
       try { parsedUrl = new URL(epUrl); } catch (e) { /* neeche reject */ }
       if (!parsedUrl || !["http:", "https:"].includes(parsedUrl.protocol) ||
           !parsedUrl.hostname || parsedUrl.username || parsedUrl.password) {
-        return send(req, res, 400, { error: "Sahi link daalo (https:// se shuru)" });
+        return send(req, res, 400, { error: "Enter a valid link (starting with https://)" });
       }
       if (kind === "telegram" &&
           !/(^|\.)(t\.me|telegram\.me)$/i.test(parsedUrl.hostname)) {
-        return send(req, res, 400, { error: "Ye Telegram link nahi lag raha" });
+        return send(req, res, 400, { error: "This does not look like a Telegram link" });
       }
       for (const f of ["animeTitle", "name"]) {
         if (b[f] !== undefined && (typeof b[f] !== "string" || b[f].length > 200))
-          return send(req, res, 400, { error: "Galat " + f });
+          return send(req, res, 400, { error: "Invalid " + f });
       }
       if (b.publicId !== undefined && b.publicId !== null &&
           (typeof b.publicId !== "string" || b.publicId.length > 300 ||
            !/^[A-Za-z0-9_:\/.\-]+$/.test(b.publicId)))
-        return send(req, res, 400, { error: "Galat publicId" });
+        return send(req, res, 400, { error: "Invalid publicId" });
       if (b.size !== undefined &&
           (typeof b.size !== "number" || !Number.isFinite(b.size) ||
            b.size < 0 || b.size > 10737418240))
-        return send(req, res, 400, { error: "Galat size" });
+        return send(req, res, 400, { error: "Invalid size" });
       const ep = await addEpisode({
         animeId,
         animeTitle: b.animeTitle || "",
@@ -560,7 +560,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "DELETE" && del) {
       if (!await requireRole(req, res, ["admin"])) return; // delete sirf admin
       const ep = await deleteEpisode(del[1]);
-      if (!ep) return send(req, res, 404, { error: "Episode nahi mila" });
+      if (!ep) return send(req, res, 404, { error: "Episode not found" });
       if (ep.publicId && cloudinaryOn && !ep.publicId.startsWith("local:")) {
         cloudinaryDestroy(ep.publicId).catch(() => {});
       }
@@ -571,10 +571,10 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, deleted: ep.id });
     }
 
-    return send(req, res, 404, { error: "Rasta nahi mila" });
+    return send(req, res, 404, { error: "Route not found" });
   } catch (e) {
     console.error(e);
-    return send(req, res, 500, { error: "Server problem, phir try karo" });
+    return send(req, res, 500, { error: "Server problem, please try again" });
   }
 });
 
