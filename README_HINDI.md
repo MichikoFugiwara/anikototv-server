@@ -114,3 +114,21 @@ dabate hi app ke andar chalenge. Wo upload nahi kar sakta.
 | "Admin code galat hai" | App wala code aur Render wala `ADMIN_CODE` alag hai |
 | Upload 100 MB par ruka | Cloudinary free limit. Link wala tareeka use karo |
 | Video nahi chala | MKV/HEVC format app me nahi chalta, MP4 (H.264) rakho |
+
+## Fast cache (Redis) — optional, free
+
+Episode list ab cache hoti hai (60 second), isliye app tez khulta hai.
+Naya episode upload/delete karte hi cache saaf ho jata hai, turant dikhta hai.
+
+- **Bina kuch kiye bhi fast hai:** server apni memory me cache rakhta hai.
+- **Asli Redis chahiye to** Upstash ka free Redis banao:
+```
+https://upstash.com
+```
+  Wahan se mila `rediss://...` wala connection string Render ke
+  Environment me is naam se daalo (value sirf Render me, chat/GitHub me kabhi nahi):
+```
+REDIS_URL
+```
+- Redis band ho ya galat ho, server rukega nahi — memory cache se chalega.
+- Check: server link kholo, `"cache":"redis"` ya `"cache":"memory"` dikhega.

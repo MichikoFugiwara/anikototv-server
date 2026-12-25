@@ -19,6 +19,8 @@ const CLD_NAME = process.env.CLOUDINARY_CLOUD_NAME || "";
 const CLD_KEY = process.env.CLOUDINARY_API_KEY || "";
 const CLD_SECRET = process.env.CLOUDINARY_API_SECRET || "";
 const cloudinaryOn = !!(CLD_NAME && CLD_KEY && CLD_SECRET);
+const REDIS_URL = process.env.REDIS_URL || "";
+const CACHE_TTL_MS = 60 * 1000; // episode list cache: 60 second
 const UPLOAD_DIR = path.join(__dirname, "uploads");
 const MAX_LINK_LEN = 2048;
 
@@ -94,15 +96,83 @@ async function deleteEpisode(id) {
   return cleanEpisode(memoryEpisodes.splice(i, 1)[0]);
 }
 
+/* ---------------- cache (Redis ya memory) ----------------
+ * REDIS_URL set ho to Redis (Upstash free rediss:// bhi chalega),
+ * warna in-memory cache — dono ka TTL 60s, bina signup ke bhi fast.
+ * Redis band/galat ho to server kabhi rukega nahi: memory/Mongo fallback.
+ */
+const memoryCache = new Map(); // key -> { value, expiresAt }
+let redisClient = null;
+let redisReady = false;
+
+function initRedis() {
+  if (!REDIS_URL) return;
+  try {
+    const Redis = require("ioredis");
+    redisClient = new Redis(REDIS_URL, {
+      lazyConnect: true,
+      connectTimeout: 3000,
+      commandTimeout: 1000,
+      maxRetriesPerRequest: 1,
+      retryStrategy: (times) => (times > 3 ? null : Math.min(times * 500, 2000)),
+      enableOfflineQueue: false
+    });
+    redisClient.on("ready", () => { redisReady = true; console.log("Redis connected"); });
+    redisClient.on("error", (e) => { redisReady = false; console.error("Redis error (fallback chalega):", e.message); });
+    redisClient.on("end", () => { redisReady = false; });
+    redisClient.connect().catch(() => { redisReady = false; });
+  } catch (e) {
+    console.error("Redis init fail (memory cache chalega):", e.message);
+    redisClient = null;
+  }
+}
+function cacheMode() { return (redisClient && redisReady) ? "redis" : "memory"; }
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("cache timeout")), ms))
+  ]);
+}
+async function cacheGet(key) {
+  if (redisClient && redisReady) {
+    try {
+      const raw = await withTimeout(redisClient.get(key), 800);
+      if (raw) return JSON.parse(raw);
+    } catch (e) { /* memory fallback */ }
+  }
+  const hit = memoryCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.value;
+  if (hit) memoryCache.delete(key);
+  return null;
+}
+async function cacheSet(key, value) {
+  memoryCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
+  if (redisClient && redisReady) {
+    try { await withTimeout(redisClient.set(key, JSON.stringify(value), "PX", CACHE_TTL_MS), 800); }
+    catch (e) { /* memory me hai hi */ }
+  }
+}
+async function cacheInvalidateEpisodes() {
+  for (const key of [...memoryCache.keys()]) {
+    if (key.startsWith("ankototv:episodes:")) memoryCache.delete(key);
+  }
+  if (redisClient && redisReady) {
+    try {
+      const keys = await withTimeout(redisClient.keys("ankototv:episodes:*"), 800);
+      if (keys.length) await withTimeout(redisClient.del(...keys), 800);
+    } catch (e) { /* TTL 60s me khud saaf ho jayega */ }
+  }
+}
+
 /* ---------------- helpers ---------------- */
-function send(res, code, obj) {
+function send(res, code, obj, extraHeaders) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, {
+  res.writeHead(code, Object.assign({
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "Content-Type, x-admin-code",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS"
-  });
+  }, extraHeaders || {}));
   res.end(body);
 }
 function readBody(req, limit) {
@@ -164,13 +234,22 @@ const server = http.createServer(async (req, res) => {
         db: mongoColl ? "mongodb" : (MONGO_URI ? "mongodb-error" : "memory-test-mode"),
         mongoError: mongoError || undefined,
         videoStorage: cloudinaryOn ? "cloudinary" : "local-test-mode",
+        cache: cacheMode(),
         adminConfigured: !!ADMIN_CODE
       });
     }
 
     if (req.method === "GET" && p === "/api/episodes") {
-      const episodes = await listEpisodes(url.searchParams.get("animeId"));
-      return send(res, 200, { episodes });
+      const animeId = url.searchParams.get("animeId");
+      const cacheKey = "ankototv:episodes:" + (animeId ? String(animeId) : "all");
+      const cached = await cacheGet(cacheKey);
+      if (cached) return send(res, 200, { episodes: cached }, { "X-Cache": "HIT" });
+      const episodes = await listEpisodes(animeId);
+      // Mongo fail hone par khaali list ko sach maan kar cache mat karo.
+      if (!(MONGO_URI && !mongoColl && episodes.length === 0)) {
+        await cacheSet(cacheKey, episodes);
+      }
+      return send(res, 200, { episodes }, { "X-Cache": "MISS" });
     }
 
     // App ko Cloudinary par seedha upload karne ki permission (signature).
@@ -248,6 +327,7 @@ const server = http.createServer(async (req, res) => {
         publicId: b.publicId ? String(b.publicId).slice(0, 300) : null,
         size: Number(b.size) || 0
       });
+      await cacheInvalidateEpisodes(); // naya episode turant dikhe
       return send(res, 201, { episode: ep });
     }
 
@@ -262,6 +342,7 @@ const server = http.createServer(async (req, res) => {
       if (ep.publicId && ep.publicId.startsWith("local:")) {
         try { fs.unlinkSync(path.join(UPLOAD_DIR, path.basename(ep.publicId.slice(6)))); } catch (e) {}
       }
+      await cacheInvalidateEpisodes(); // delete turant dikhe
       return send(res, 200, { ok: true, deleted: ep.id });
     }
 
@@ -272,6 +353,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+initRedis();
 initMongo().then(() => {
   server.listen(PORT, () => {
     console.log("An!kotoTv server port " + PORT +
