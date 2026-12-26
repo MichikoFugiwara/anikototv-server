@@ -548,7 +548,7 @@ async function cloudinaryDestroy(publicId) {
   return r.json().catch(() => ({}));
 }
 
-/* v30 chat module (username accounts, DM/group/channel). */
+/* v31 chat module (stickers) (username accounts, DM/group/channel). */
 const chatApp = require("./chat")({
   send, readJSON, hasBadKeys, isPlainObject, queryKeysOk,
   hashCode, verifyCode, withAuthSlot, cloudinarySign,
@@ -582,7 +582,7 @@ const server = http.createServer(async (req, res) => {
         uploaderConfigured: !!uploaderHash,
         auth: "argon2id",
         roles: ["viewer", "uploader", "admin"],
-        chat: true, version: "30.0",
+        chat: true, version: "31.0", stickers: true,
         rateLimit: { read: RL.read.limit, auth: RL.auth.limit,
                      mutate: RL.mutate.limit, perMinute: true }
       });

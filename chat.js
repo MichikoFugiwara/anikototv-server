@@ -1,5 +1,5 @@
 "use strict";
-/* An!kotoTv Chat v30 — original Telegram-inspired chat backend.
+/* An!kotoTv Chat v31 (stickers, pin, forward, saved) — based on v30 — original Telegram-inspired chat backend.
    Username+password accounts (Argon2id), hashed session tokens,
    DM/group/channel, messages, replies, edit/delete, read receipts,
    typing + presence via polling. MongoDB when available, memory for
@@ -160,7 +160,9 @@ module.exports = function createChat(deps) {
       other = members.find(m => m.id !== userId) || members[0] || null;
       title = other ? other.displayName : "Chat";
     }
+    if (c.type === "saved") title = "Saved Messages";
     return { id: c._id, type: c.type, title, ownerId: c.ownerId,
+      pinned: c.pinned || null,
       members, other, memberCount: c.members.length,
       isMember: c.members.includes(userId),
       canPost: c.type !== "channel" || c.ownerId === userId,
@@ -171,8 +173,10 @@ module.exports = function createChat(deps) {
     return { id: m._id, chatId: m.chatId, senderId: m.senderId,
       senderName: m.senderName || "", text: m.deleted ? "" : (m.text || ""),
       kind: m.deleted ? "deleted" : (m.kind || "text"),
-      url: m.deleted ? "" : (m.url || ""), fileName: m.fileName || "",
+      url: m.deleted ? "" : (m.url || ""), sticker: m.deleted ? "" : (m.sticker || ""),
+      fileName: m.fileName || "",
       size: m.size || 0, replyTo: m.replyTo || null,
+      forwardedFrom: m.deleted ? "" : (m.forwardedFrom || ""),
       edited: !!m.edited, deleted: !!m.deleted,
       readBy: m.readBy || [], createdAt: m.createdAt };
   }
@@ -207,6 +211,30 @@ module.exports = function createChat(deps) {
   }
   const COLORS = ["#22b8f0", "#7c5cff", "#ff7ab6", "#ffb020",
                   "#2ed573", "#ff6b6b", "#00c2a8", "#5b8cff"];
+
+  const STICKER_IDS = new Set(["faces_laugh", "faces_rofl", "faces_loveface", "faces_hearteyes", "faces_cool", "faces_pleading", "faces_cry", "faces_mindblown", "anime_sakura", "anime_blade", "anime_sparkle", "anime_fire", "anime_moon", "anime_star", "anime_ramen", "anime_dragon", "animals_cat", "animals_dog", "animals_bunny", "animals_panda", "animals_fox", "animals_frog", "animals_monkey", "animals_lion", "love_heart", "love_sparkheart", "love_cupid", "love_kiss", "love_hug", "love_rose", "love_letter", "love_hands", "funny_clown", "funny_poop", "funny_eyes", "funny_zany", "funny_upsidedown", "funny_smirk", "funny_suspicious", "funny_woozy", "party_party", "party_confetti", "party_partying", "party_cake", "party_gift", "party_trophy", "party_hundred", "party_rocket"]);
+
+  function previewFor(kind, text) {
+    return kind === "text" ? String(text || "").slice(0, 120)
+      : ({ photo: "📷 Photo", video: "🎬 Video",
+           audio: "🎤 Voice message", file: "📎 File",
+           sticker: "🌟 Sticker" }[kind] || "Message");
+  }
+  async function ensureSaved(userId) {
+    const mine = await chatsForUser(userId);
+    let saved = mine.find(c => c.type === "saved");
+    if (!saved) {
+      saved = { _id: uid("c"), type: "saved", title: "Saved Messages",
+        ownerId: userId, members: [userId], createdAt: now(),
+        updatedAt: now(), lastMessage: null, pinned: null };
+      await saveChat(saved);
+    }
+    return saved;
+  }
+  function canPin(chat, userId) {
+    return chat.members.includes(userId) &&
+      (chat.type !== "channel" || chat.ownerId === userId);
+  }
 
   async function handle(req, res, url, p) {
     if (!p.startsWith("/api/chat/")) return false;
@@ -303,10 +331,19 @@ module.exports = function createChat(deps) {
           { messages: rows.map(messageView) }), true;
       }
       if (req.method === "GET" && p === "/api/chat/chats") {
+        await ensureSaved(me._id);
         const rows = await chatsForUser(me._id);
+        rows.sort((a, b) => (b.type === "saved") - (a.type === "saved") ||
+          b.updatedAt - a.updatedAt);
         const chats = [];
         for (const c of rows) chats.push(await chatView(c, me._id));
         return send(req, res, 200, { chats }), true;
+      }
+      if ((req.method === "GET" || req.method === "POST") &&
+          p === "/api/chat/saved") {
+        const saved = await ensureSaved(me._id);
+        return send(req, res, 200,
+          { chat: await chatView(saved, me._id) }), true;
       }
       if (req.method === "POST" && p === "/api/chat/chats") {
         const b = await readJSON(req).catch(() => null);
@@ -372,7 +409,7 @@ module.exports = function createChat(deps) {
         const isMember = chat.members.includes(me._id);
 
         if (req.method === "POST" && sub === "/join") {
-          if (chat.type === "dm")
+          if (chat.type === "dm" || chat.type === "saved")
             return send(req, res, 400, { error: "Cannot join a private chat" }), true;
           if (!isMember) {
             chat.members.push(me._id);
@@ -383,9 +420,36 @@ module.exports = function createChat(deps) {
         if (!isMember)
           return send(req, res, 403, { error: "Join this chat first" }), true;
 
+        if (req.method === "POST" && (sub === "/pin" || sub === "/unpin")) {
+          if (!canPin(chat, me._id))
+            return send(req, res, 403,
+              { error: "Only the channel owner can pin here" }), true;
+          if (sub === "/unpin") {
+            await updateChat(chat._id, { pinned: null });
+            chat.pinned = null;
+            return send(req, res, 200,
+              { chat: await chatView(chat, me._id) }), true;
+          }
+          const b = await readJSON(req).catch(() => null);
+          if (!bodyOk(b, ["messageId"]) ||
+              typeof b.messageId !== "string" || !ID_RE.test(b.messageId))
+            return send(req, res, 400, { error: "Invalid pin" }), true;
+          const msg = await findMessage(b.messageId);
+          if (!msg || msg.chatId !== chat._id || msg.deleted)
+            return send(req, res, 400,
+              { error: "Message not found in this chat" }), true;
+          const pinned = { id: msg._id, senderName: msg.senderName || "",
+            kind: msg.kind || "text",
+            text: previewFor(msg.kind, msg.text),
+            createdAt: msg.createdAt };
+          await updateChat(chat._id, { pinned });
+          chat.pinned = pinned;
+          return send(req, res, 200,
+            { chat: await chatView(chat, me._id) }), true;
+        }
         if (req.method === "POST" && sub === "/members") {
           const b = await readJSON(req).catch(() => null);
-          if (!bodyOk(b, ["username"]) || chat.type === "dm")
+          if (!bodyOk(b, ["username"]) || chat.type === "dm" || chat.type === "saved")
             return send(req, res, 400, { error: "Invalid request" }), true;
           const u = await findUserByName(String(b.username || "")
             .trim().toLowerCase().replace(/^@/, ""));
@@ -430,16 +494,36 @@ module.exports = function createChat(deps) {
             return send(req, res, 403,
               { error: "Only the channel owner can post here" }), true;
           const b = await readJSON(req).catch(() => null);
-          if (!bodyOk(b, ["text", "kind", "url", "fileName", "size", "replyTo"]))
+          if (!bodyOk(b, ["text", "kind", "url", "fileName", "size", "replyTo", "sticker"]))
             return send(req, res, 400, { error: "Invalid message" }), true;
           const kind = b.kind || "text";
-          if (!["text", "photo", "video", "file", "audio"].includes(kind))
+          if (!["text", "photo", "video", "file", "audio", "sticker"].includes(kind))
             return send(req, res, 400, { error: "Invalid kind" }), true;
           const text = b.text === undefined ? "" : b.text;
           if (!str(text, 4000))
             return send(req, res, 400, { error: "Message too long" }), true;
           let msgUrl = "";
-          if (kind !== "text") {
+          let stickerId = "";
+          if (kind === "sticker") {
+            /* Built-in sticker: known id only. Custom sticker: https image
+               url (uploaded to Cloudinary by the app) and no id. Anyone
+               who can post in the chat may send stickers. */
+            const hasId = b.sticker !== undefined && b.sticker !== null && b.sticker !== "";
+            const hasUrl = b.url !== undefined && b.url !== null && b.url !== "";
+            if (hasId === hasUrl)
+              return send(req, res, 400,
+                { error: "Send a sticker or a sticker image" }), true;
+            if (hasId) {
+              if (typeof b.sticker !== "string" || !STICKER_IDS.has(b.sticker))
+                return send(req, res, 400, { error: "Unknown sticker" }), true;
+              stickerId = b.sticker;
+              if (!str(text, 16))
+                return send(req, res, 400, { error: "Invalid sticker" }), true;
+            }
+          } else if (b.sticker !== undefined && b.sticker !== null && b.sticker !== "") {
+            return send(req, res, 400, { error: "Invalid sticker" }), true;
+          }
+          if (kind !== "text" && !(kind === "sticker" && stickerId)) {
             if (!str(b.url, 2048)) return send(req, res, 400,
               { error: "File link missing" }), true;
             let parsed = null;
@@ -470,13 +554,12 @@ module.exports = function createChat(deps) {
           }
           const msg = { _id: uid("m"), chatId: chat._id, senderId: me._id,
             senderName: me.displayName, text: text.trim(), kind,
-            url: msgUrl, fileName: b.fileName || "", size: b.size || 0,
-            replyTo, edited: false, deleted: false,
+            url: msgUrl, sticker: stickerId,
+            fileName: b.fileName || "", size: b.size || 0,
+            replyTo, forwardedFrom: "", edited: false, deleted: false,
             readBy: [me._id], createdAt: now() };
           await saveMessage(msg);
-          const preview = kind === "text" ? msg.text.slice(0, 120)
-            : ({ photo: "📷 Photo", video: "🎬 Video",
-                 audio: "🎤 Voice message", file: "📎 File" }[kind] || "Message");
+          const preview = previewFor(kind, msg.text);
           await updateChat(chat._id, { updatedAt: msg.createdAt,
             lastMessage: { text: preview, senderId: me._id,
               senderName: me.displayName, createdAt: msg.createdAt } });
@@ -487,8 +570,44 @@ module.exports = function createChat(deps) {
         return send(req, res, 404, { error: "Route not found" }), true;
       }
 
-      const msgMatch = /^\/api\/chat\/messages\/([a-z][a-f0-9]{24})$/.exec(p);
-      if (msgMatch && (req.method === "PUT" || req.method === "DELETE")) {
+      const msgMatch = /^\/api\/chat\/messages\/([a-z][a-f0-9]{24})(\/forward)?$/.exec(p);
+      if (msgMatch && req.method === "POST" && msgMatch[2] === "/forward") {
+        const msg = await findMessage(msgMatch[1]);
+        if (!msg || msg.deleted)
+          return send(req, res, 404, { error: "Message not found" }), true;
+        const source = await findChat(msg.chatId);
+        if (!source || !source.members.includes(me._id))
+          return send(req, res, 403,
+            { error: "You are not in that chat" }), true;
+        const b = await readJSON(req).catch(() => null);
+        if (!bodyOk(b, ["toChatId"]) || typeof b.toChatId !== "string" ||
+            !ID_RE.test(b.toChatId))
+          return send(req, res, 400, { error: "Choose a chat" }), true;
+        const target = await findChat(b.toChatId);
+        if (!target || !target.members.includes(me._id))
+          return send(req, res, 403,
+            { error: "Join that chat first" }), true;
+        if (target.type === "channel" && target.ownerId !== me._id)
+          return send(req, res, 403,
+            { error: "Only the channel owner can post there" }), true;
+        const copy = { _id: uid("m"), chatId: target._id, senderId: me._id,
+          senderName: me.displayName, text: msg.text || "",
+          kind: msg.kind || "text", url: msg.url || "",
+          sticker: msg.sticker || "", fileName: msg.fileName || "",
+          size: msg.size || 0, replyTo: null,
+          forwardedFrom: msg.forwardedFrom || msg.senderName || "",
+          edited: false, deleted: false, readBy: [me._id],
+          createdAt: now() };
+        await saveMessage(copy);
+        await updateChat(target._id, { updatedAt: copy.createdAt,
+          lastMessage: { text: previewFor(copy.kind, copy.text),
+            senderId: me._id, senderName: me.displayName,
+            createdAt: copy.createdAt } });
+        return send(req, res, 201, { message: messageView(copy),
+          chat: await chatView(target, me._id) }), true;
+      }
+      if (msgMatch && !msgMatch[2] &&
+          (req.method === "PUT" || req.method === "DELETE")) {
         const msg = await findMessage(msgMatch[1]);
         if (!msg) return send(req, res, 404, { error: "Message not found" }), true;
         if (msg.senderId !== me._id)
@@ -496,7 +615,11 @@ module.exports = function createChat(deps) {
             { error: "You can only change your own messages" }), true;
         if (req.method === "DELETE") {
           await updateMessage(msg._id,
-            { deleted: true, text: "", url: "" });
+            { deleted: true, text: "", url: "", sticker: "",
+              forwardedFrom: "" });
+          const owner = await findChat(msg.chatId);
+          if (owner && owner.pinned && owner.pinned.id === msg._id)
+            await updateChat(owner._id, { pinned: null });
           return send(req, res, 200, { ok: true }), true;
         }
         const b = await readJSON(req).catch(() => null);
@@ -504,6 +627,12 @@ module.exports = function createChat(deps) {
           return send(req, res, 400, { error: "Invalid text" }), true;
         await updateMessage(msg._id, { text: b.text.trim(), edited: true });
         msg.text = b.text.trim(); msg.edited = true;
+        const ownerChat = await findChat(msg.chatId);
+        if (ownerChat && ownerChat.pinned &&
+            ownerChat.pinned.id === msg._id) {
+          ownerChat.pinned.text = previewFor(msg.kind, msg.text);
+          await updateChat(ownerChat._id, { pinned: ownerChat.pinned });
+        }
         return send(req, res, 200, { message: messageView(msg) }), true;
       }
 

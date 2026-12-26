@@ -190,3 +190,10 @@ UPLOADER_CODE
 ## v30 Chat (2026-12-26)
 
 App ab anime app nahi, Telegram-jaisa chat app hai (original design). Username+password account (Argon2id hash), DM/group/channel, photo/video/file/voice Cloudinary signed upload (100 MB), reply/edit/delete, read ticks, typing/online polling. Purana episodes data DB me untouched hai, app UI me anime nahi dikhta. Naye collections: chat_users, chat_sessions, chat_chats, chat_messages. Koi naya env var nahi chahiye. Push ke baad Render par Manual Deploy zaroori hai (auto-deploy nahi hota).
+
+
+## v31 Stickers (2026-12-26)
+
+Koi bhi sticker bhej sakta hai (channel me sirf owner, pehle jaisa rule). 6 original sticker packs (Faces, Anime Vibes, Animals, Love, Funny, Party — kul 48, Telegram ke assets nahi), emoji ke saath Stickers tab, Recent aur Saved (favorite) stickers phone par save hote hain, apni image upload karke sticker bana sakte ho (Cloudinary, 100 MB limit), aaye hue sticker ko tap karke Save kar sakte ho. Backend message kind `sticker` hai: built-in sticker sirf known id se, custom sticker sirf https image link se. Koi naya env var/account nahi. Push ke baad Render Manual Deploy zaroori hai; deploy se pehle v31 app se sticker nahi jayega (baaki chat chalegi).
+
+Saath me long-press message menu: Reply, Copy, Copy Link, Save to Gallery (phone gallery ke An!kotoTv folder me), Save to Saved Messages (personal saved chat, chat list me sabse upar), Forward (chat chun kar), Pin/Unpin (chat ke upar pinned bar; channel me sirf owner pin karega), Edit/Delete apne message par. Backend: chat par `pinned` snapshot, `saved` type chat, forward copy par `forwardedFrom`.
