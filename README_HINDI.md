@@ -206,3 +206,13 @@ Telegram-jaisa delete: message dabaye rakhne par Delete — confirmation dialog 
 Chat screen bottom-anchored hai Telegram ki tarah: naye message neeche aate hain, chat latest message par khulti hai, input neeche fixed hai; upar padh rahe ho to auto-scroll nahi hota, "New messages" button aata hai.
 
 Profile picture: apni DP upload/change/remove (Cloudinary), group/channel DP owner badal sakta hai; DP chat list, header, profile, search aur members me dikhti hai, tap karne par badi dikhti hai. Birthday: profile me date add/edit/remove, "Hide birth year" on ho to dusro ko sirf din-mahina dikhta hai. Koi naya env var/account nahi. Push ke baad Render Manual Deploy zaroori hai; deploy se pehle v32 ke naye delete/DP/birthday server se fail honge (baaki chat chalegi).
+
+## v34 naye features
+- Message reactions (❤️👍😂😮😢🔥👏🙏), group/channel polls with voting
+- Scheduled messages (time par auto-send; free server soya ho to thoda late ho sakta hai)
+- Mute / archive chats, chat folders (All/Personal/Groups/Channels/Unread/Archived)
+- Block user, report user/chat/message, draft saving (phone par)
+- Link preview, animated GIF stickers, 24h stories/status
+- WebRTC voice/video call (signaling polling se; dono ka app open hona chahiye, push notification nahi hai)
+- Naye Mongo collections: chat_stories, chat_reports, chat_scheduled, chat_calls
+- Koi naya env var / account / card nahi. Deploy ke baad root par version 34.0 aana chahiye.

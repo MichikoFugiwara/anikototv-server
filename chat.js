@@ -1,5 +1,5 @@
 "use strict";
-/* An!kotoTv Chat v32 (Telegram-style delete, bottom-anchored UI, DP + birthday) — based on v30 — original Telegram-inspired chat backend.
+/* An!kotoTv Chat v34 (reactions, polls, scheduled, mute/archive, block/report, link preview, GIF stickers, stories, WebRTC calls) — original Telegram-inspired chat backend.
    Username+password accounts (Argon2id), hashed session tokens,
    DM/group/channel, messages, replies, edit/delete, read receipts,
    typing + presence via polling. MongoDB when available, memory for
@@ -11,7 +11,7 @@ module.exports = function createChat(deps) {
           hashCode, verifyCode, withAuthSlot, cloudinarySign,
           cloudinaryOn, CLD_NAME, CLD_KEY, cloudinaryDestroy, getDb } = deps;
 
-  const mem = { users: [], sessions: [], chats: [], messages: [] };
+  const mem = { users: [], sessions: [], chats: [], messages: [], stories: [], reports: [], scheduled: [], calls: [] };
   const typing = new Map(); // chatId -> Map(userId -> expiry)
   let cols = null;
 
@@ -22,12 +22,19 @@ module.exports = function createChat(deps) {
       users: db.collection("chat_users"),
       sessions: db.collection("chat_sessions"),
       chats: db.collection("chat_chats"),
-      messages: db.collection("chat_messages")
+      messages: db.collection("chat_messages"),
+      stories: db.collection("chat_stories"),
+      reports: db.collection("chat_reports"),
+      scheduled: db.collection("chat_scheduled"),
+      calls: db.collection("chat_calls")
     };
     await cols.users.createIndex({ username: 1 }, { unique: true });
     await cols.sessions.createIndex({ tokenHash: 1 }, { unique: true });
     await cols.chats.createIndex({ members: 1, updatedAt: -1 });
     await cols.messages.createIndex({ chatId: 1, createdAt: 1 });
+    await cols.stories.createIndex({ expiresAt: 1 });
+    await cols.scheduled.createIndex({ sendAt: 1 });
+    await cols.calls.createIndex({ toId: 1, status: 1 });
     console.log("Chat collections ready");
   }
 
@@ -103,6 +110,26 @@ module.exports = function createChat(deps) {
   async function deleteChatDoc(id) {
     if (cols) await cols.chats.deleteOne({ _id: id });
     else mem.chats = mem.chats.filter(c => c._id !== id);
+  }
+  const collOf = n => cols ? cols[n] : null;
+  async function saveDoc(name, doc) {
+    if (cols) await cols[name].insertOne(doc); else mem[name].push(doc);
+  }
+  async function findDoc(name, id) {
+    if (cols) return cols[name].findOne({ _id: id });
+    return mem[name].find(d => d._id === id) || null;
+  }
+  async function updateDoc(name, id, fields) {
+    if (cols) await cols[name].updateOne({ _id: id }, { $set: fields });
+    else Object.assign(mem[name].find(d => d._id === id) || {}, fields);
+  }
+  async function deleteDoc(name, id) {
+    if (cols) await cols[name].deleteOne({ _id: id });
+    else mem[name] = mem[name].filter(d => d._id !== id);
+  }
+  async function allDocs(name) {
+    if (cols) return cols[name].find({}).limit(500).toArray();
+    return mem[name].slice();
   }
   async function allMessagesIn(chatId) {
     if (cols) return cols.messages.find({ chatId }).toArray();
@@ -203,6 +230,8 @@ module.exports = function createChat(deps) {
       isMember: c.members.includes(userId),
       canPost: c.type !== "channel" || c.ownerId === userId,
       lastMessage: last, updatedAt: c.updatedAt,
+      muted: (c.mutedFor || []).includes(userId),
+      archived: (c.archivedFor || []).includes(userId),
       unread: c.members.includes(userId)
         ? await unreadCount(c._id, userId, clearedBefore) : 0 };
   }
@@ -215,6 +244,8 @@ module.exports = function createChat(deps) {
       size: m.size || 0, replyTo: m.replyTo || null,
       forwardedFrom: m.deleted ? "" : (m.forwardedFrom || ""),
       edited: !!m.edited, deleted: !!m.deleted,
+      reactions: m.deleted ? {} : (m.reactions || {}),
+      poll: m.deleted ? null : (m.poll || null),
       readBy: m.readBy || [], createdAt: m.createdAt };
   }
 
@@ -255,7 +286,8 @@ module.exports = function createChat(deps) {
     return kind === "text" ? String(text || "").slice(0, 120)
       : ({ photo: "📷 Photo", video: "🎬 Video",
            audio: "🎤 Voice message", file: "📎 File",
-           sticker: "🌟 Sticker" }[kind] || "Message");
+           sticker: "🌟 Sticker", gif: "🎞️ GIF",
+           poll: "📊 Poll" }[kind] || "Message");
   }
   async function ensureSaved(userId) {
     const mine = await chatsForUser(userId);
@@ -345,6 +377,51 @@ module.exports = function createChat(deps) {
       }
     }
     await refreshLastMessage(chat);
+  }
+  const REACTIONS = ["❤️","👍","😂","😮","😢","🔥","👏","🙏"];
+  const GIF_IDS = new Set(["gif_laugh","gif_dance","gif_party","gif_love","gif_clap","gif_fire","gif_wave","gif_thumbs","gif_cry","gif_wow","gif_sleep","gif_rocket"]);
+  function isBlocked(a, b) {
+    return !!a && !!b && ((a.blocked || []).includes(b._id) ||
+      (b.blocked || []).includes(a._id));
+  }
+  async function deliverScheduled() {
+    const due = (await allDocs("scheduled")).filter(x => x.sendAt <= now());
+    for (const item of due) {
+      await deleteDoc("scheduled", item._id);
+      const chat = await findChat(item.chatId);
+      const sender = await findUserById(item.senderId);
+      if (!chat || !sender || !chat.members.includes(item.senderId)) continue;
+      if (chat.type === "channel" && chat.ownerId !== item.senderId) continue;
+      const msg = { _id: uid("m"), chatId: chat._id, senderId: sender._id,
+        senderName: sender.displayName, text: item.text || "",
+        kind: "text", url: "", sticker: "", fileName: "", size: 0,
+        replyTo: null, forwardedFrom: "", edited: false, deleted: false,
+        deletedFor: [], readBy: [sender._id], reactions: {}, poll: null,
+        createdAt: now() };
+      await saveMessage(msg);
+      await updateChat(chat._id, { updatedAt: msg.createdAt, hiddenFor: [],
+        lastMessage: { text: previewFor("text", msg.text),
+          senderId: sender._id, senderName: sender.displayName,
+          createdAt: msg.createdAt } });
+    }
+    return due.length;
+  }
+  function storyView(st, meId) {
+    return { id: st._id, userId: st.userId, username: st.username || "",
+      displayName: st.displayName || "", avatarUrl: st.avatarUrl || "",
+      kind: st.kind, text: st.text || "", url: st.url || "",
+      createdAt: st.createdAt, expiresAt: st.expiresAt,
+      seenBy: st.seenBy || [], seen: (st.seenBy || []).includes(meId),
+      mine: st.userId === meId };
+  }
+  function callView(c, meId) {
+    return { id: c._id, fromId: c.fromId, toId: c.toId,
+      fromName: c.fromName || "", toName: c.toName || "",
+      mode: c.mode, status: c.status, offer: c.offer || null,
+      answer: c.answer || null,
+      iceFrom: c.iceFrom || [], iceTo: c.iceTo || [],
+      createdAt: c.createdAt, updatedAt: c.updatedAt,
+      mine: c.fromId === meId };
   }
   async function handle(req, res, url, p) {
     if (!p.startsWith("/api/chat/")) return false;
@@ -454,6 +531,7 @@ module.exports = function createChat(deps) {
           { messages: rows.map(messageView) }), true;
       }
       if (req.method === "GET" && p === "/api/chat/chats") {
+        await deliverScheduled().catch(() => {});
         await ensureSaved(me._id);
         const rows = (await chatsForUser(me._id))
           .filter(c => !(c.hiddenFor || []).includes(me._id));
@@ -483,6 +561,8 @@ module.exports = function createChat(deps) {
           if (!other) return send(req, res, 404, { error: "User not found" }), true;
           if (other._id === me._id)
             return send(req, res, 400, { error: "That is your own username" }), true;
+          if (isBlocked(me, other))
+            return send(req, res, 403, { error: "This user is blocked" }), true;
           const existing = (await chatsForUser(me._id)).find(c =>
             c.type === "dm" && c.members.includes(other._id));
           if (existing)
@@ -512,6 +592,219 @@ module.exports = function createChat(deps) {
           lastMessage: null };
         await saveChat(chat);
         return send(req, res, 201, { chat: await chatView(chat, me._id) }), true;
+      }
+
+      /* ---- v34: block / report / link preview / stories / calls ---- */
+      if (req.method === "POST" && p === "/api/chat/block") {
+        const b = await readJSON(req).catch(() => null);
+        if (!bodyOk(b, ["username", "blocked"]) ||
+            typeof b.blocked !== "boolean")
+          return send(req, res, 400, { error: "Invalid block" }), true;
+        const other = await findUserByName(String(b.username || "")
+          .trim().toLowerCase().replace(/^@/, ""));
+        if (!other) return send(req, res, 404, { error: "User not found" }), true;
+        if (other._id === me._id)
+          return send(req, res, 400, { error: "You cannot block yourself" }), true;
+        let blocked = (me.blocked || []).filter(id => id !== other._id);
+        if (b.blocked) blocked.push(other._id);
+        await updateUser(me._id, { blocked }); me.blocked = blocked;
+        return send(req, res, 200, { ok: true, blocked: b.blocked,
+          username: other.username }), true;
+      }
+      if (req.method === "GET" && p === "/api/chat/blocked") {
+        const out = [];
+        for (const id of (me.blocked || [])) {
+          const u = await findUserById(id);
+          if (u) out.push(publicUser(u));
+        }
+        return send(req, res, 200, { users: out }), true;
+      }
+      if (req.method === "POST" && p === "/api/chat/report") {
+        const b = await readJSON(req).catch(() => null);
+        if (!bodyOk(b, ["targetType", "targetId", "reason"]) ||
+            !["user", "chat", "message"].includes(b.targetType) ||
+            typeof b.targetId !== "string" || !ID_RE.test(b.targetId) ||
+            !str(b.reason, 500) || !b.reason.trim())
+          return send(req, res, 400, { error: "Invalid report" }), true;
+        const doc = { _id: uid("r"), reporterId: me._id,
+          targetType: b.targetType, targetId: b.targetId,
+          reason: b.reason.trim(), status: "open", createdAt: now() };
+        await saveDoc("reports", doc);
+        return send(req, res, 201, { ok: true, reportId: doc._id }), true;
+      }
+      if (req.method === "GET" && p === "/api/chat/link-preview") {
+        if (!queryKeysOk(url))
+          return send(req, res, 400, { error: "Invalid query" }), true;
+        const raw = String(url.searchParams.get("url") || "").slice(0, 2048);
+        let target = null;
+        try { target = new URL(raw); } catch (e) {}
+        const host = target ? target.hostname.toLowerCase() : "";
+        const privateHost = !target || target.protocol !== "https:" ||
+          target.username || target.password || host === "localhost" ||
+          host.endsWith(".local") || host.endsWith(".internal") ||
+          /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":");
+        if (privateHost)
+          return send(req, res, 400, { error: "Only public https links" }), true;
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 6000);
+          const r = await fetch(target.toString(), { signal: ctrl.signal,
+            redirect: "follow",
+            headers: { "User-Agent": "AnKotoTv-LinkPreview/1.0" } });
+          clearTimeout(timer);
+          const finalHost = new URL(r.url).hostname.toLowerCase();
+          if (/^\d+\.\d+\.\d+\.\d+$/.test(finalHost) ||
+              finalHost === "localhost")
+            return send(req, res, 400, { error: "Only public https links" }), true;
+          const html = (await r.text()).slice(0, 200000);
+          const pick = (re) => { const m = re.exec(html);
+            return m ? m[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"')
+              .replace(/&#39;/g, "'").trim().slice(0, 300) : ""; };
+          const title = pick(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+            pick(/<title[^>]*>([^<]+)<\/title>/i);
+          const description = pick(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) ||
+            pick(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+          let image = pick(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+          if (image && !image.startsWith("https://")) image = "";
+          return send(req, res, 200, { url: target.toString(),
+            host, title: title || host, description, image }), true;
+        } catch (e) {
+          return send(req, res, 200, { url: target.toString(), host,
+            title: host, description: "", image: "" }), true;
+        }
+      }
+      if (req.method === "GET" && p === "/api/chat/stories") {
+        const mine = await chatsForUser(me._id);
+        const contacts = new Set([me._id]);
+        mine.forEach(c => c.members.forEach(id => contacts.add(id)));
+        const rows = (await allDocs("stories"))
+          .filter(st => st.expiresAt > now() && contacts.has(st.userId) &&
+            !(me.blocked || []).includes(st.userId))
+          .sort((a, b) => b.createdAt - a.createdAt);
+        return send(req, res, 200,
+          { stories: rows.map(st => storyView(st, me._id)) }), true;
+      }
+      if (req.method === "POST" && p === "/api/chat/stories") {
+        const b = await readJSON(req).catch(() => null);
+        if (!bodyOk(b, ["text", "url", "kind"]) ||
+            !["text", "photo"].includes(b.kind || "text") ||
+            (b.text !== undefined && !str(b.text, 300)) ||
+            (b.kind === "photo" && !validHttpsUrl(b.url || "")) ||
+            (b.kind !== "photo" && !(b.text || "").trim()))
+          return send(req, res, 400, { error: "Invalid story" }), true;
+        const doc = { _id: uid("t"), userId: me._id,
+          username: me.username, displayName: me.displayName,
+          avatarUrl: me.avatarUrl || "", kind: b.kind || "text",
+          text: (b.text || "").trim(),
+          url: b.kind === "photo" ? b.url.trim() : "",
+          seenBy: [me._id], createdAt: now(),
+          expiresAt: now() + 24 * 3600 * 1000 };
+        await saveDoc("stories", doc);
+        return send(req, res, 201, { story: storyView(doc, me._id) }), true;
+      }
+      const storyMatch = /^\/api\/chat\/stories\/([a-z][a-f0-9]{24})(\/view)?$/.exec(p);
+      if (storyMatch && req.method === "POST" && storyMatch[2] === "/view") {
+        const st = await findDoc("stories", storyMatch[1]);
+        if (!st || st.expiresAt <= now())
+          return send(req, res, 404, { error: "Story not found" }), true;
+        const seenBy = [...new Set([...(st.seenBy || []), me._id])];
+        await updateDoc("stories", st._id, { seenBy }); st.seenBy = seenBy;
+        return send(req, res, 200, { story: storyView(st, me._id) }), true;
+      }
+      if (storyMatch && req.method === "DELETE" && !storyMatch[2]) {
+        const st = await findDoc("stories", storyMatch[1]);
+        if (!st || st.userId !== me._id)
+          return send(req, res, 403, { error: "Only your own story" }), true;
+        await deleteDoc("stories", st._id);
+        return send(req, res, 200, { ok: true }), true;
+      }
+      if (req.method === "POST" && p === "/api/chat/calls") {
+        const b = await readJSON(req).catch(() => null);
+        if (!bodyOk(b, ["username", "mode", "offer"]) ||
+            !["voice", "video"].includes(b.mode) ||
+            !isPlainObject(b.offer) || typeof b.offer.sdp !== "string" ||
+            b.offer.sdp.length > 30000 || b.offer.type !== "offer")
+          return send(req, res, 400, { error: "Invalid call" }), true;
+        const other = await findUserByName(String(b.username || "")
+          .trim().toLowerCase().replace(/^@/, ""));
+        if (!other) return send(req, res, 404, { error: "User not found" }), true;
+        if (other._id === me._id)
+          return send(req, res, 400, { error: "You cannot call yourself" }), true;
+        if (isBlocked(me, other))
+          return send(req, res, 403, { error: "This user is blocked" }), true;
+        const doc = { _id: uid("k"), fromId: me._id, toId: other._id,
+          fromName: me.displayName, toName: other.displayName,
+          mode: b.mode, status: "ringing",
+          offer: { type: "offer", sdp: b.offer.sdp }, answer: null,
+          iceFrom: [], iceTo: [], createdAt: now(), updatedAt: now() };
+        await saveDoc("calls", doc);
+        return send(req, res, 201, { call: callView(doc, me._id) }), true;
+      }
+      if (req.method === "GET" && p === "/api/chat/calls/incoming") {
+        const rows = (await allDocs("calls"))
+          .filter(c => c.toId === me._id && c.status === "ringing" &&
+            now() - c.createdAt < 90000)
+          .sort((a, b) => b.createdAt - a.createdAt);
+        return send(req, res, 200,
+          { calls: rows.map(c => callView(c, me._id)) }), true;
+      }
+      const callMatch = /^\/api\/chat\/calls\/([a-z][a-f0-9]{24})(\/(answer|ice|end|reject))?$/.exec(p);
+      if (callMatch) {
+        const call = await findDoc("calls", callMatch[1]);
+        if (!call || (call.fromId !== me._id && call.toId !== me._id))
+          return send(req, res, 404, { error: "Call not found" }), true;
+        const sub = callMatch[2] || "";
+        if (req.method === "GET" && !sub)
+          return send(req, res, 200, { call: callView(call, me._id) }), true;
+        if (req.method === "POST" && sub === "/answer") {
+          if (call.toId !== me._id)
+            return send(req, res, 403, { error: "Only the receiver can answer" }), true;
+          const b = await readJSON(req).catch(() => null);
+          if (!bodyOk(b, ["answer"]) || !isPlainObject(b.answer) ||
+              b.answer.type !== "answer" || typeof b.answer.sdp !== "string" ||
+              b.answer.sdp.length > 30000)
+            return send(req, res, 400, { error: "Invalid answer" }), true;
+          const fields = { answer: { type: "answer", sdp: b.answer.sdp },
+            status: "connected", updatedAt: now() };
+          await updateDoc("calls", call._id, fields); Object.assign(call, fields);
+          return send(req, res, 200, { call: callView(call, me._id) }), true;
+        }
+        if (req.method === "POST" && sub === "/ice") {
+          const b = await readJSON(req).catch(() => null);
+          if (!bodyOk(b, ["candidate"]) || !isPlainObject(b.candidate) ||
+              typeof b.candidate.candidate !== "string" ||
+              b.candidate.candidate.length > 2000)
+            return send(req, res, 400, { error: "Invalid candidate" }), true;
+          const key = call.fromId === me._id ? "iceFrom" : "iceTo";
+          const list = [...(call[key] || []), {
+            candidate: b.candidate.candidate,
+            sdpMid: b.candidate.sdpMid || null,
+            sdpMLineIndex: b.candidate.sdpMLineIndex ?? null }].slice(-100);
+          await updateDoc("calls", call._id, { [key]: list, updatedAt: now() });
+          call[key] = list;
+          return send(req, res, 200, { ok: true }), true;
+        }
+        if (req.method === "POST" && (sub === "/end" || sub === "/reject")) {
+          const status = sub === "/reject" ? "rejected" : "ended";
+          await updateDoc("calls", call._id, { status, updatedAt: now() });
+          call.status = status;
+          return send(req, res, 200, { call: callView(call, me._id) }), true;
+        }
+      }
+      if (req.method === "GET" && p === "/api/chat/scheduled") {
+        const rows = (await allDocs("scheduled"))
+          .filter(x => x.senderId === me._id)
+          .sort((a, b) => a.sendAt - b.sendAt);
+        return send(req, res, 200, { scheduled: rows.map(x => ({
+          id: x._id, chatId: x.chatId, text: x.text, sendAt: x.sendAt })) }), true;
+      }
+      const schedMatch = /^\/api\/chat\/scheduled\/([a-z][a-f0-9]{24})$/.exec(p);
+      if (schedMatch && req.method === "DELETE") {
+        const item = await findDoc("scheduled", schedMatch[1]);
+        if (!item || item.senderId !== me._id)
+          return send(req, res, 404, { error: "Scheduled message not found" }), true;
+        await deleteDoc("scheduled", item._id);
+        return send(req, res, 200, { ok: true }), true;
       }
 
       /* signed Cloudinary upload for chat media (100 MB free limit) */
@@ -660,6 +953,44 @@ module.exports = function createChat(deps) {
           }
           return send(req, res, 200, { chat: await chatView(chat, me._id) }), true;
         }
+        if (req.method === "POST" && sub === "/prefs") {
+          const b = await readJSON(req).catch(() => null);
+          if (!bodyOk(b, ["muted", "archived"]) ||
+              (b.muted !== undefined && typeof b.muted !== "boolean") ||
+              (b.archived !== undefined && typeof b.archived !== "boolean"))
+            return send(req, res, 400, { error: "Invalid preferences" }), true;
+          const fields = {};
+          if (b.muted !== undefined) {
+            fields.mutedFor = b.muted
+              ? [...new Set([...(chat.mutedFor || []), me._id])]
+              : (chat.mutedFor || []).filter(id => id !== me._id);
+          }
+          if (b.archived !== undefined) {
+            fields.archivedFor = b.archived
+              ? [...new Set([...(chat.archivedFor || []), me._id])]
+              : (chat.archivedFor || []).filter(id => id !== me._id);
+          }
+          await updateChat(chat._id, fields); Object.assign(chat, fields);
+          return send(req, res, 200,
+            { chat: await chatView(chat, me._id) }), true;
+        }
+        if (req.method === "POST" && sub === "/schedule") {
+          if (chat.type === "channel" && chat.ownerId !== me._id)
+            return send(req, res, 403,
+              { error: "Only the channel owner can post here" }), true;
+          const b = await readJSON(req).catch(() => null);
+          if (!bodyOk(b, ["text", "sendAt"]) || !str(b.text, 4000) ||
+              !b.text.trim() || typeof b.sendAt !== "number" ||
+              b.sendAt < now() + 30000 || b.sendAt > now() + 366 * 24 * 3600 * 1000)
+            return send(req, res, 400,
+              { error: "Pick a future time for the message" }), true;
+          const doc = { _id: uid("q"), chatId: chat._id,
+            senderId: me._id, text: b.text.trim(), sendAt: b.sendAt,
+            createdAt: now() };
+          await saveDoc("scheduled", doc);
+          return send(req, res, 201, { scheduled: { id: doc._id,
+            chatId: doc.chatId, text: doc.text, sendAt: doc.sendAt } }), true;
+        }
         if (req.method === "POST" && sub === "/read") {
           await markRead(chat._id, me._id);
           return send(req, res, 200, { ok: true }), true;
@@ -694,17 +1025,42 @@ module.exports = function createChat(deps) {
           if (chat.type === "channel" && chat.ownerId !== me._id)
             return send(req, res, 403,
               { error: "Only the channel owner can post here" }), true;
+          if (chat.type === "dm") {
+            const otherId = chat.members.find(id => id !== me._id);
+            const other = otherId ? await findUserById(otherId) : null;
+            if (other && isBlocked(me, other))
+              return send(req, res, 403, { error: "This user is blocked" }), true;
+          }
           const b = await readJSON(req).catch(() => null);
-          if (!bodyOk(b, ["text", "kind", "url", "fileName", "size", "replyTo", "sticker"]))
+          if (!bodyOk(b, ["text", "kind", "url", "fileName", "size", "replyTo", "sticker", "pollQuestion", "pollOptions"]))
             return send(req, res, 400, { error: "Invalid message" }), true;
           const kind = b.kind || "text";
-          if (!["text", "photo", "video", "file", "audio", "sticker"].includes(kind))
+          if (!["text", "photo", "video", "file", "audio", "sticker", "gif", "poll"].includes(kind))
             return send(req, res, 400, { error: "Invalid kind" }), true;
           const text = b.text === undefined ? "" : b.text;
           if (!str(text, 4000))
             return send(req, res, 400, { error: "Message too long" }), true;
           let msgUrl = "";
           let stickerId = "";
+          let poll = null;
+          if (kind === "poll") {
+            if (chat.type === "dm" || chat.type === "saved")
+              return send(req, res, 400,
+                { error: "Polls are for groups and channels" }), true;
+            if (!str(b.pollQuestion, 300) || !b.pollQuestion.trim() ||
+                !Array.isArray(b.pollOptions) || b.pollOptions.length < 2 ||
+                b.pollOptions.length > 10 ||
+                b.pollOptions.some(x => !str(x, 100) || !x.trim()))
+              return send(req, res, 400, { error: "Invalid poll" }), true;
+            poll = { question: b.pollQuestion.trim(),
+              options: b.pollOptions.map(x => ({ text: x.trim(), votes: [] })),
+              closed: false };
+          }
+          if (kind === "gif") {
+            if (typeof b.sticker !== "string" || !GIF_IDS.has(b.sticker))
+              return send(req, res, 400, { error: "Unknown GIF" }), true;
+            stickerId = b.sticker;
+          }
           if (kind === "sticker") {
             /* Built-in sticker: known id only. Custom sticker: https image
                url (uploaded to Cloudinary by the app) and no id. Anyone
@@ -721,10 +1077,10 @@ module.exports = function createChat(deps) {
               if (!str(text, 16))
                 return send(req, res, 400, { error: "Invalid sticker" }), true;
             }
-          } else if (b.sticker !== undefined && b.sticker !== null && b.sticker !== "") {
+          } else if (kind !== "gif" && b.sticker !== undefined && b.sticker !== null && b.sticker !== "") {
             return send(req, res, 400, { error: "Invalid sticker" }), true;
           }
-          if (kind !== "text" && !(kind === "sticker" && stickerId)) {
+          if (kind !== "text" && kind !== "poll" && !(kind === "sticker" && stickerId) && kind !== "gif") {
             if (!str(b.url, 2048)) return send(req, res, 400,
               { error: "File link missing" }), true;
             let parsed = null;
@@ -758,6 +1114,7 @@ module.exports = function createChat(deps) {
             url: msgUrl, sticker: stickerId,
             fileName: b.fileName || "", size: b.size || 0,
             replyTo, forwardedFrom: "", edited: false, deleted: false, deletedFor: [],
+            reactions: {}, poll,
             readBy: [me._id], createdAt: now() };
           await saveMessage(msg);
           const preview = previewFor(kind, msg.text);
@@ -800,7 +1157,51 @@ module.exports = function createChat(deps) {
         return send(req, res, 200,
           { ok: true, deleted, skipped, scope: b.scope }), true;
       }
-      const msgMatch = /^\/api\/chat\/messages\/([a-z][a-f0-9]{24})(\/forward|\/delete)?$/.exec(p);
+      const msgMatch = /^\/api\/chat\/messages\/([a-z][a-f0-9]{24})(\/forward|\/delete|\/react|\/vote|\/closepoll)?$/.exec(p);
+      if (msgMatch && req.method === "POST" &&
+          ["/react", "/vote", "/closepoll"].includes(msgMatch[2])) {
+        const msg = await findMessage(msgMatch[1]);
+        if (!msg || msg.deleted)
+          return send(req, res, 404, { error: "Message not found" }), true;
+        const chat = await findChat(msg.chatId);
+        if (!chat || !chat.members.includes(me._id))
+          return send(req, res, 403, { error: "You are not in that chat" }), true;
+        const b = await readJSON(req).catch(() => null);
+        if (msgMatch[2] === "/react") {
+          if (!bodyOk(b, ["emoji"]) || !REACTIONS.includes(b.emoji))
+            return send(req, res, 400, { error: "Invalid reaction" }), true;
+          const reactions = Object.assign({}, msg.reactions || {});
+          const list = reactions[b.emoji] || [];
+          reactions[b.emoji] = list.includes(me._id)
+            ? list.filter(id => id !== me._id) : [...list, me._id];
+          if (!reactions[b.emoji].length) delete reactions[b.emoji];
+          await updateMessage(msg._id, { reactions }); msg.reactions = reactions;
+          return send(req, res, 200, { message: messageView(msg) }), true;
+        }
+        if (!msg.poll)
+          return send(req, res, 400, { error: "This is not a poll" }), true;
+        if (msgMatch[2] === "/closepoll") {
+          if (msg.senderId !== me._id && chat.ownerId !== me._id)
+            return send(req, res, 403,
+              { error: "Only the poll creator or owner can close it" }), true;
+          const poll = Object.assign({}, msg.poll, { closed: true });
+          await updateMessage(msg._id, { poll }); msg.poll = poll;
+          return send(req, res, 200, { message: messageView(msg) }), true;
+        }
+        if (!bodyOk(b, ["optionIndex"]) ||
+            !Number.isInteger(b.optionIndex) ||
+            b.optionIndex < 0 || b.optionIndex >= msg.poll.options.length)
+          return send(req, res, 400, { error: "Invalid vote" }), true;
+        if (msg.poll.closed)
+          return send(req, res, 400, { error: "This poll is closed" }), true;
+        const poll = { question: msg.poll.question, closed: false,
+          options: msg.poll.options.map((o, i) => ({ text: o.text,
+            votes: i === b.optionIndex
+              ? [...new Set([...(o.votes || []), me._id])]
+              : (o.votes || []).filter(id => id !== me._id) })) };
+        await updateMessage(msg._id, { poll }); msg.poll = poll;
+        return send(req, res, 200, { message: messageView(msg) }), true;
+      }
       if (msgMatch && req.method === "POST" && msgMatch[2] === "/forward") {
         const msg = await findMessage(msgMatch[1]);
         if (!msg || msg.deleted)
@@ -827,6 +1228,9 @@ module.exports = function createChat(deps) {
           size: msg.size || 0, replyTo: null,
           forwardedFrom: msg.forwardedFrom || msg.senderName || "",
           edited: false, deleted: false, deletedFor: [], readBy: [me._id],
+          reactions: {}, poll: msg.poll ? { question: msg.poll.question,
+            options: msg.poll.options.map(o => ({ text: o.text, votes: [] })),
+            closed: false } : null,
           createdAt: now() };
         await saveMessage(copy);
         await updateChat(target._id, { updatedAt: copy.createdAt, hiddenFor: [],
