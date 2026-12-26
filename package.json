@@ -4,7 +4,7 @@
     "ioredis": "^5.4.1",
     "hash-wasm": "^4.13.0"
   },
-  "description": "An!kotoTv Chat server v31 (stickers) (username chat, groups, channels; Render free + MongoDB Atlas + Cloudinary free)",
+  "description": "An!kotoTv Chat server v32 (Telegram-style delete, DP, birthday; Render free + MongoDB Atlas + Cloudinary free)",
   "engines": {
     "node": ">=18"
   },

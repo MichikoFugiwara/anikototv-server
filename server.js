@@ -535,7 +535,7 @@ function cloudinarySign(params) {
     .map(k => k + "=" + params[k]).join("&") + CLD_SECRET;
   return crypto.createHash("sha1").update(toSign).digest("hex");
 }
-async function cloudinaryDestroy(publicId) {
+async function cloudinaryDestroy(publicId, resourceType) {
   const timestamp = Math.floor(Date.now() / 1000);
   const signature = cloudinarySign({ public_id: publicId, timestamp });
   const form = new URLSearchParams({
@@ -543,16 +543,18 @@ async function cloudinaryDestroy(publicId) {
     api_key: CLD_KEY, signature
   });
   const r = await fetch(
-    "https://api.cloudinary.com/v1_1/" + CLD_NAME + "/video/destroy",
+    "https://api.cloudinary.com/v1_1/" + CLD_NAME + "/" +
+    (["image","video","raw"].includes(resourceType) ? resourceType : "video") +
+    "/destroy",
     { method: "POST", body: form });
   return r.json().catch(() => ({}));
 }
 
-/* v31 chat module (stickers) (username accounts, DM/group/channel). */
+/* v32 chat module (delete/DP/birthday) (username accounts, DM/group/channel). */
 const chatApp = require("./chat")({
   send, readJSON, hasBadKeys, isPlainObject, queryKeysOk,
   hashCode, verifyCode, withAuthSlot, cloudinarySign,
-  cloudinaryOn, CLD_NAME, CLD_KEY, getDb: () => mongoDb
+  cloudinaryOn, CLD_NAME, CLD_KEY, cloudinaryDestroy, getDb: () => mongoDb
 });
 
 /* ---------------- server ---------------- */
@@ -582,7 +584,7 @@ const server = http.createServer(async (req, res) => {
         uploaderConfigured: !!uploaderHash,
         auth: "argon2id",
         roles: ["viewer", "uploader", "admin"],
-        chat: true, version: "31.0", stickers: true,
+        chat: true, version: "32.0", stickers: true, delete: true, profiles: true,
         rateLimit: { read: RL.read.limit, auth: RL.auth.limit,
                      mutate: RL.mutate.limit, perMinute: true }
       });
