@@ -216,3 +216,7 @@ Profile picture: apni DP upload/change/remove (Cloudinary), group/channel DP own
 - WebRTC voice/video call (signaling polling se; dono ka app open hona chahiye, push notification nahi hai)
 - Naye Mongo collections: chat_stories, chat_reports, chat_scheduled, chat_calls
 - Koi naya env var / account / card nahi. Deploy ke baad root par version 34.0 aana chahiye.
+
+
+## v36
+Profile page (badi DP, ID, Set Photo/Edit Info/Settings, profile music, personal channel card, mobile privacy, bio/username/birthday), Posts/Archived Posts/Gifts tabs, Account edit page aur Chat Automation auto-reply. Naye collections: chat_posts, chat_gifts.

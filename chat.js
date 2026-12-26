@@ -1,5 +1,5 @@
 "use strict";
-/* An!kotoTv Chat v34 (reactions, polls, scheduled, mute/archive, block/report, link preview, GIF stickers, stories, WebRTC calls) — original Telegram-inspired chat backend.
+/* An!kotoTv Chat v36 (reactions, polls, scheduled, mute/archive, block/report, link preview, GIF stickers, stories, WebRTC calls) — original Telegram-inspired chat backend.
    Username+password accounts (Argon2id), hashed session tokens,
    DM/group/channel, messages, replies, edit/delete, read receipts,
    typing + presence via polling. MongoDB when available, memory for
@@ -11,7 +11,7 @@ module.exports = function createChat(deps) {
           hashCode, verifyCode, withAuthSlot, cloudinarySign,
           cloudinaryOn, CLD_NAME, CLD_KEY, cloudinaryDestroy, getDb } = deps;
 
-  const mem = { users: [], sessions: [], chats: [], messages: [], stories: [], reports: [], scheduled: [], calls: [] };
+  const mem = { users: [], sessions: [], chats: [], messages: [], stories: [], reports: [], scheduled: [], calls: [], posts: [], gifts: [] };
   const typing = new Map(); // chatId -> Map(userId -> expiry)
   let cols = null;
 
@@ -26,7 +26,9 @@ module.exports = function createChat(deps) {
       stories: db.collection("chat_stories"),
       reports: db.collection("chat_reports"),
       scheduled: db.collection("chat_scheduled"),
-      calls: db.collection("chat_calls")
+      calls: db.collection("chat_calls"),
+      posts: db.collection("chat_posts"),
+      gifts: db.collection("chat_gifts")
     };
     await cols.users.createIndex({ username: 1 }, { unique: true });
     await cols.sessions.createIndex({ tokenHash: 1 }, { unique: true });
@@ -35,6 +37,7 @@ module.exports = function createChat(deps) {
     await cols.stories.createIndex({ expiresAt: 1 });
     await cols.scheduled.createIndex({ sendAt: 1 });
     await cols.calls.createIndex({ toId: 1, status: 1 });
+    await cols.posts.createIndex({ userId: 1, createdAt: -1 });
     console.log("Chat collections ready");
   }
 
@@ -203,6 +206,13 @@ module.exports = function createChat(deps) {
       avatarUrl: u.avatarUrl || "",
       birthday: bd && u.hideBirthYear && !forSelf ? bd.slice(5) : bd,
       hideBirthYear: !!u.hideBirthYear,
+      lastName: u.lastName || "", music: u.music || "",
+      mobile: (forSelf || !u.hideMobile) ? (u.mobile || "") : "",
+      hideMobile: !!u.hideMobile,
+      personalChannelId: u.personalChannelId || "",
+      numericId: String(parseInt(crypto.createHash("sha256").update(u._id).digest("hex").slice(0,10),16)%900000000+100000000),
+      autoReplyEnabled: forSelf ? !!u.autoReplyEnabled : undefined,
+      autoReplyMessage: forSelf ? (u.autoReplyMessage || "") : undefined,
       online: now() - (u.lastSeen || 0) < 60000, lastSeen: u.lastSeen || 0 };
   }
   async function chatView(c, userId) {
@@ -447,7 +457,7 @@ module.exports = function createChat(deps) {
             ? b.displayName.trim() : username;
           const passwordHash = await withAuthSlot(() => hashCode(b.password));
           const user = { _id: uid("u"), username, displayName, bio: "",
-            avatarUrl: "", birthday: "", hideBirthYear: false,
+            avatarUrl: "", birthday: "", hideBirthYear: false, lastName:"", music:"", mobile:"", hideMobile:true, personalChannelId:"", autoReplyEnabled:false, autoReplyMessage:"",
             passwordHash, color: COLORS[Math.floor(Math.random() * COLORS.length)],
             createdAt: now(), lastSeen: now() };
           try { await saveUser(user); }
@@ -482,7 +492,16 @@ module.exports = function createChat(deps) {
       if (req.method === "PUT" && p === "/api/chat/me") {
         const b = await readJSON(req).catch(() => null);
         if (!bodyOk(b, ["displayName", "bio", "avatarUrl",
-                        "birthday", "hideBirthYear"]) ||
+                        "birthday", "hideBirthYear", "lastName", "music",
+                        "mobile", "hideMobile", "personalChannelId",
+                        "autoReplyEnabled", "autoReplyMessage"]) ||
+            (b.lastName !== undefined && !str(b.lastName, 60)) ||
+            (b.music !== undefined && !str(b.music, 120)) ||
+            (b.mobile !== undefined && (typeof b.mobile!=="string" || !/^\+?[0-9 ]{0,18}$/.test(b.mobile))) ||
+            (b.hideMobile !== undefined && typeof b.hideMobile!=="boolean") ||
+            (b.personalChannelId !== undefined && b.personalChannelId!=="" && (typeof b.personalChannelId!=="string" || !ID_RE.test(b.personalChannelId))) ||
+            (b.autoReplyEnabled !== undefined && typeof b.autoReplyEnabled!=="boolean") ||
+            (b.autoReplyMessage !== undefined && !str(b.autoReplyMessage, 500)) ||
             (b.displayName !== undefined &&
              (!str(b.displayName, 60) || !b.displayName.trim())) ||
             (b.bio !== undefined && !str(b.bio, 160)) ||
@@ -501,9 +520,60 @@ module.exports = function createChat(deps) {
         if (b.birthday !== undefined) fields.birthday = b.birthday;
         if (b.hideBirthYear !== undefined)
           fields.hideBirthYear = b.hideBirthYear;
+        for (const k of ["lastName","music","mobile","personalChannelId","autoReplyMessage"])
+          if (b[k] !== undefined) fields[k] = b[k].trim();
+        if (b.hideMobile !== undefined) fields.hideMobile = b.hideMobile;
+        if (b.autoReplyEnabled !== undefined) fields.autoReplyEnabled = b.autoReplyEnabled;
+        if (fields.personalChannelId) {
+          const pc = await findChat(fields.personalChannelId);
+          if (!pc || pc.type!=="channel" || pc.ownerId!==me._id)
+            return send(req,res,400,{error:"Pick your own channel"}),true;
+        }
         await updateUser(me._id, fields);
         Object.assign(me, fields);
         return send(req, res, 200, { user: publicUser(me, true) }), true;
+      }
+      if (p === "/api/chat/me/posts" || p.startsWith("/api/chat/me/posts/")) {
+        if (req.method === "GET" && p === "/api/chat/me/posts") {
+          const rows=(await allDocs("posts")).filter(x=>x.userId===me._id).sort((a,b)=>b.createdAt-a.createdAt);
+          return send(req,res,200,{posts:rows.map(x=>({id:x._id,url:x.url,text:x.text||"",archived:!!x.archived,createdAt:x.createdAt}))}),true;
+        }
+        if (req.method === "POST" && p === "/api/chat/me/posts") {
+          const b=await readJSON(req).catch(()=>null);
+          if(!bodyOk(b,["url","text"])||!validHttpsUrl(b.url||"")||(b.text!==undefined&&!str(b.text,300)))
+            return send(req,res,400,{error:"Invalid post"}),true;
+          const post={_id:uid("p"),userId:me._id,url:b.url.trim(),text:(b.text||"").trim(),archived:false,createdAt:now()};
+          await saveDoc("posts",post);
+          return send(req,res,201,{post:{id:post._id,url:post.url,text:post.text,archived:false,createdAt:post.createdAt}}),true;
+        }
+        const m=/^\/api\/chat\/me\/posts\/([a-z][a-f0-9]{24})$/.exec(p);
+        if (m && (req.method==="PUT"||req.method==="DELETE")) {
+          const post=await findDoc("posts",m[1]);
+          if(!post||post.userId!==me._id) return send(req,res,404,{error:"Post not found"}),true;
+          if(req.method==="DELETE"){ await deleteDoc("posts",m[1]); return send(req,res,200,{ok:true}),true; }
+          const b=await readJSON(req).catch(()=>null);
+          if(!bodyOk(b,["archived"])||typeof b.archived!=="boolean")
+            return send(req,res,400,{error:"Invalid post"}),true;
+          await updateDoc("posts",m[1],{archived:b.archived});
+          return send(req,res,200,{ok:true,archived:b.archived}),true;
+        }
+        return send(req,res,404,{error:"Route not found"}),true;
+      }
+      if (req.method === "GET" && p === "/api/chat/me/gifts") {
+        const rows=(await allDocs("gifts")).filter(x=>x.toId===me._id).sort((a,b)=>b.createdAt-a.createdAt);
+        return send(req,res,200,{gifts:rows.map(x=>({id:x._id,name:x.name||"Gift",fromName:x.fromName||"",createdAt:x.createdAt}))}),true;
+      }
+      if (req.method === "GET" && p.startsWith("/api/chat/profile/")) {
+        const uname=p.slice("/api/chat/profile/".length).toLowerCase();
+        if(!USER_RE.test(uname)) return send(req,res,400,{error:"Invalid username"}),true;
+        const u=await findUserByName(uname);
+        if(!u) return send(req,res,404,{error:"User not found"}),true;
+        let channel=null;
+        if(u.personalChannelId){ const c=await findChat(u.personalChannelId);
+          if(c&&c.type==="channel") channel={id:c._id,title:c.title,avatarUrl:c.avatarUrl||"",subscribers:c.members.length,lastMessage:c.lastMessage||null,updatedAt:c.updatedAt}; }
+        const posts=(await allDocs("posts")).filter(x=>x.userId===u._id&&!x.archived).sort((a,b)=>b.createdAt-a.createdAt)
+          .map(x=>({id:x._id,url:x.url,text:x.text||"",createdAt:x.createdAt}));
+        return send(req,res,200,{user:publicUser(u,u._id===me._id),channel,posts}),true;
       }
       if (req.method === "GET" && p === "/api/chat/users") {
         if (!queryKeysOk(url)) return send(req, res, 400, { error: "Invalid query" }), true;
@@ -1123,6 +1193,21 @@ module.exports = function createChat(deps) {
               senderName: me.displayName, createdAt: msg.createdAt } });
           const tmap = typing.get(chat._id);
           if (tmap) tmap.delete(me._id);
+          if (chat.type==="dm") {
+            const otherId=chat.members.find(id=>id!==me._id);
+            const other=otherId?await findUserById(otherId):null;
+            if(other&&other.autoReplyEnabled&&other.autoReplyMessage&&!msg.autoReply){
+              const auto={_id:uid("m"),chatId:chat._id,senderId:other._id,
+                senderName:other.displayName,text:other.autoReplyMessage,kind:"text",
+                url:"",sticker:"",fileName:"",size:0,replyTo:null,forwardedFrom:"",
+                edited:false,deleted:false,deletedFor:[],reactions:{},poll:null,
+                autoReply:true,readBy:[other._id],createdAt:now()+1};
+              await saveMessage(auto);
+              await updateChat(chat._id,{updatedAt:auto.createdAt,
+                lastMessage:{text:previewFor("text",auto.text),senderId:other._id,
+                  senderName:other.displayName,createdAt:auto.createdAt}});
+            }
+          }
           return send(req, res, 201, { message: messageView(msg) }), true;
         }
         return send(req, res, 404, { error: "Route not found" }), true;
