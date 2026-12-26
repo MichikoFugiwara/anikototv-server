@@ -45,6 +45,7 @@ const MAX_LINK_LEN = 2048;
 /* ---------------- storage (episodes metadata) ---------------- */
 let memoryEpisodes = [];
 let mongoColl = null;
+let mongoDb = null;
 let mongoError = null;
 
 async function initMongo() {
@@ -53,7 +54,8 @@ async function initMongo() {
     const { MongoClient } = require("mongodb");
     const client = new MongoClient(MONGO_URI, { serverSelectionTimeoutMS: 10000 });
     await client.connect();
-    mongoColl = client.db("ankototv").collection("episodes");
+    mongoDb = client.db("ankototv");
+    mongoColl = mongoDb.collection("episodes");
     await mongoColl.createIndex({ createdAt: -1 });
     console.log("MongoDB connected");
   } catch (e) {
@@ -342,7 +344,7 @@ function send429(req, res, r) {
 function rlBucketFor(req, p) {
   if (req.method === "OPTIONS") return null;
   if (req.method === "GET" && p.startsWith("/files/")) return "files";
-  if (req.method === "POST" && p === "/api/auth/role") return "auth";
+  if (req.method === "POST" && (p === "/api/auth/role" || p === "/api/chat/login" || p === "/api/chat/register")) return "auth";
   if (["POST", "PUT", "DELETE"].includes(req.method)) return "mutate";
   return "read";
 }
@@ -381,7 +383,7 @@ function send(req, res, code, obj, extraHeaders) {
   const headers = Object.assign({
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, x-admin-code",
+    "Access-Control-Allow-Headers": "Content-Type, x-admin-code, Authorization",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Vary": "Accept-Encoding"
   }, (res && res._rlHeaders) || {}, extraHeaders || {});
@@ -546,6 +548,13 @@ async function cloudinaryDestroy(publicId) {
   return r.json().catch(() => ({}));
 }
 
+/* v30 chat module (username accounts, DM/group/channel). */
+const chatApp = require("./chat")({
+  send, readJSON, hasBadKeys, isPlainObject, queryKeysOk,
+  hashCode, verifyCode, withAuthSlot, cloudinarySign,
+  cloudinaryOn, CLD_NAME, CLD_KEY, getDb: () => mongoDb
+});
+
 /* ---------------- server ---------------- */
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
@@ -573,6 +582,7 @@ const server = http.createServer(async (req, res) => {
         uploaderConfigured: !!uploaderHash,
         auth: "argon2id",
         roles: ["viewer", "uploader", "admin"],
+        chat: true, version: "30.0",
         rateLimit: { read: RL.read.limit, auth: RL.auth.limit,
                      mutate: RL.mutate.limit, perMinute: true }
       });
@@ -754,6 +764,7 @@ const server = http.createServer(async (req, res) => {
       return send(req, res, 200, { ok: true, deleted: ep.id });
     }
 
+    if (await chatApp.handle(req, res, url, p)) return;
     return send(req, res, 404, { error: "Route not found" });
   } catch (e) {
     console.error(e);
@@ -762,7 +773,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 initRedis();
-Promise.all([initAuth(), initMongo()]).then(() => {
+Promise.all([initAuth(), initMongo()]).then(async () => {
+  try { await chatApp.init(); } catch (e) { console.error("Chat init fail:", e.message); }
   server.listen(PORT, () => {
     console.log("An!kotoTv server port " + PORT +
       " | db=" + (mongoColl ? "mongodb" : "memory") +

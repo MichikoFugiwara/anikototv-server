@@ -4,7 +4,7 @@
     "ioredis": "^5.4.1",
     "hash-wasm": "^4.13.0"
   },
-  "description": "An!kotoTv shared episode list server (Render free + MongoDB Atlas + Cloudinary free)",
+  "description": "An!kotoTv Chat server v30 (username chat, groups, channels; Render free + MongoDB Atlas + Cloudinary free)",
   "engines": {
     "node": ">=18"
   },
@@ -13,5 +13,5 @@
   "scripts": {
     "start": "node server.js"
   },
-  "version": "1.3.0"
+  "version": "2.0.0"
 }

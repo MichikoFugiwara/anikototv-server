@@ -185,3 +185,8 @@ UPLOADER_CODE
 - Counter Redis me rehta hai (REDIS_URL ho to), warna server memory me. IP seedha store nahi hota, sirf uska hash key me jata hai.
 - Ek hi ghar/office Wi-Fi (NAT) ke peeche kai log ek IP share karte hain — isliye read limit generous rakhi hai taaki asli user na phanse.
 - Limit badalni ho to Render env: `RL_READ_PER_MIN`, `RL_AUTH_PER_MIN`, `RL_MUTATE_PER_MIN`, `RL_FILES_PER_MIN`, `RL_AUTH_FAIL_MAX` (number, per minute).
+
+
+## v30 Chat (2026-12-26)
+
+App ab anime app nahi, Telegram-jaisa chat app hai (original design). Username+password account (Argon2id hash), DM/group/channel, photo/video/file/voice Cloudinary signed upload (100 MB), reply/edit/delete, read ticks, typing/online polling. Purana episodes data DB me untouched hai, app UI me anime nahi dikhta. Naye collections: chat_users, chat_sessions, chat_chats, chat_messages. Koi naya env var nahi chahiye. Push ke baad Render par Manual Deploy zaroori hai (auto-deploy nahi hota).
