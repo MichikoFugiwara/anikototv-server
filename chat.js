@@ -1,5 +1,7 @@
 "use strict";
-/* An!kotoTv Chat v36 (reactions, polls, scheduled, mute/archive, block/report, link preview, GIF stickers, stories, WebRTC calls) — original Telegram-inspired chat backend.
+/* An!kotoTv Chat v37 (Ghost Mode + AyuGram-style settings/history/filters,
+   reactions, polls, scheduled, mute/archive, block/report, link preview,
+   GIF stickers, stories, WebRTC calls) — original Telegram-inspired backend.
    Username+password accounts (Argon2id), hashed session tokens,
    DM/group/channel, messages, replies, edit/delete, read receipts,
    typing + presence via polling. MongoDB when available, memory for
@@ -11,7 +13,7 @@ module.exports = function createChat(deps) {
           hashCode, verifyCode, withAuthSlot, cloudinarySign,
           cloudinaryOn, CLD_NAME, CLD_KEY, cloudinaryDestroy, getDb } = deps;
 
-  const mem = { users: [], sessions: [], chats: [], messages: [], stories: [], reports: [], scheduled: [], calls: [], posts: [], gifts: [] };
+  const mem = { users: [], sessions: [], chats: [], messages: [], stories: [], reports: [], scheduled: [], calls: [], posts: [], gifts: [], history: [] };
   const typing = new Map(); // chatId -> Map(userId -> expiry)
   let cols = null;
 
@@ -28,7 +30,8 @@ module.exports = function createChat(deps) {
       scheduled: db.collection("chat_scheduled"),
       calls: db.collection("chat_calls"),
       posts: db.collection("chat_posts"),
-      gifts: db.collection("chat_gifts")
+      gifts: db.collection("chat_gifts"),
+      history: db.collection("chat_history")
     };
     await cols.users.createIndex({ username: 1 }, { unique: true });
     await cols.sessions.createIndex({ tokenHash: 1 }, { unique: true });
@@ -38,6 +41,8 @@ module.exports = function createChat(deps) {
     await cols.scheduled.createIndex({ sendAt: 1 });
     await cols.calls.createIndex({ toId: 1, status: 1 });
     await cols.posts.createIndex({ userId: 1, createdAt: -1 });
+    await cols.history.createIndex({ userId: 1, savedAt: -1 });
+    await cols.history.createIndex({ userId: 1, chatId: 1, savedAt: -1 });
     console.log("Chat collections ready");
   }
 
@@ -198,6 +203,137 @@ module.exports = function createChat(deps) {
     return rows.filter(u => u._id !== selfId);
   }
 
+  /* ---- v37 AyuGram-style settings (original implementation) ---- */
+  const GHOST_KEYS = ["dontRead","dontReadStories","dontSendOnline",
+    "dontSendTyping","autoOffline","readOnInteract","alertBeforeStory",
+    "scheduledDelay"];
+  function defaultSettings() {
+    return { ghost: { dontRead:false, dontReadStories:false,
+        dontSendOnline:false, dontSendTyping:false, autoOffline:false,
+        readOnInteract:false, alertBeforeStory:false, scheduledDelay:false },
+      premiumLocal: { emojiStatus:"", profileColor:"" },
+      filters: [], hideBlocked:false,
+      notif: { enabled:true, sound:true, vibrate:true, preview:true },
+      simpleReplies:false, hideCounters:false, hideAllChats:false,
+      saveHistory:true, saveMedia:true };
+  }
+  function cleanFilter(f) {
+    if (!isPlainObject(f) || hasBadKeys(f, 0)) return null;
+    const keys = ["id","name","pattern","reversed","caseInsensitive",
+      "scope","chatId","enabled"];
+    if (!Object.keys(f).every(k => keys.includes(k))) return null;
+    if (!str(f.pattern, 200) || !f.pattern.trim()) return null;
+    if (f.name !== undefined && !str(f.name, 60)) return null;
+    for (const k of ["reversed","caseInsensitive","enabled"])
+      if (f[k] !== undefined && typeof f[k] !== "boolean") return null;
+    const scope = f.scope === undefined ? "shared" : f.scope;
+    if (!["shared","chat"].includes(scope)) return null;
+    let chatId = "";
+    if (scope === "chat") {
+      if (typeof f.chatId !== "string" || !ID_RE.test(f.chatId)) return null;
+      chatId = f.chatId;
+    }
+    try { new RegExp(f.pattern, f.caseInsensitive === false ? "" : "i"); }
+    catch (e) { return null; }
+    return { id: (typeof f.id === "string" && ID_RE.test(f.id)) ? f.id : uid("f"),
+      name: (f.name || "").trim() || f.pattern.trim().slice(0, 40),
+      pattern: f.pattern, reversed: !!f.reversed,
+      caseInsensitive: f.caseInsensitive !== false,
+      scope, chatId, enabled: f.enabled !== false };
+  }
+  /* Merge a partial settings object over current; null = invalid. */
+  function mergeSettings(current, patch) {
+    if (!isPlainObject(patch) || hasBadKeys(patch, 0)) return null;
+    const out = JSON.parse(JSON.stringify(current));
+    const topKeys = Object.keys(defaultSettings());
+    if (!Object.keys(patch).every(k => topKeys.includes(k))) return null;
+    if (patch.ghost !== undefined) {
+      if (!isPlainObject(patch.ghost) ||
+          !Object.keys(patch.ghost).every(k => GHOST_KEYS.includes(k)) ||
+          Object.values(patch.ghost).some(v => typeof v !== "boolean"))
+        return null;
+      Object.assign(out.ghost, patch.ghost);
+    }
+    if (patch.premiumLocal !== undefined) {
+      const pl = patch.premiumLocal;
+      if (!isPlainObject(pl) ||
+          !Object.keys(pl).every(k => ["emojiStatus","profileColor"].includes(k)) ||
+          (pl.emojiStatus !== undefined && !str(pl.emojiStatus, 16)) ||
+          (pl.profileColor !== undefined &&
+           !(pl.profileColor === "" || /^#[0-9a-fA-F]{6}$/.test(pl.profileColor))))
+        return null;
+      if (pl.emojiStatus !== undefined) out.premiumLocal.emojiStatus = pl.emojiStatus.trim();
+      if (pl.profileColor !== undefined) out.premiumLocal.profileColor = pl.profileColor;
+    }
+    if (patch.notif !== undefined) {
+      const nf = patch.notif;
+      if (!isPlainObject(nf) ||
+          !Object.keys(nf).every(k => ["enabled","sound","vibrate","preview"].includes(k)) ||
+          Object.values(nf).some(v => typeof v !== "boolean")) return null;
+      Object.assign(out.notif, nf);
+    }
+    if (patch.filters !== undefined) {
+      if (!Array.isArray(patch.filters) || patch.filters.length > 50) return null;
+      const cleaned = patch.filters.map(cleanFilter);
+      if (cleaned.some(f => !f)) return null;
+      out.filters = cleaned;
+    }
+    for (const k of ["hideBlocked","simpleReplies","hideCounters",
+                     "hideAllChats","saveHistory","saveMedia"]) {
+      if (patch[k] !== undefined) {
+        if (typeof patch[k] !== "boolean") return null;
+        out[k] = patch[k];
+      }
+    }
+    return out;
+  }
+  function settingsOf(u) {
+    const merged = u && u.settings
+      ? mergeSettings(defaultSettings(), u.settings) : null;
+    return merged || defaultSettings();
+  }
+  function ghostOf(u) { return settingsOf(u).ghost; }
+  function presenceHidden(u) {
+    const g = ghostOf(u); return !!(g.dontSendOnline || g.autoOffline);
+  }
+  function numericIdOf(u) {
+    return String(parseInt(crypto.createHash("sha256").update(u._id)
+      .digest("hex").slice(0,10),16)%900000000+100000000);
+  }
+  async function allUsers() {
+    if (cols) return cols.users.find({}).limit(5000).toArray();
+    return mem.users.slice();
+  }
+  /* Save a deleted/edited snapshot for every member who keeps history.
+     Returns true when someone also saves media (file must be kept). */
+  async function saveHistorySnapshots(chat, msg, event, newText) {
+    let keepMedia = false;
+    for (const memberId of chat.members.slice(0, 200)) {
+      const member = await findUserById(memberId);
+      if (!member) continue;
+      const st = settingsOf(member);
+      if (!st.saveHistory) continue;
+      if (st.saveMedia && msg.url) keepMedia = true;
+      await saveDoc("history", { _id: uid("h"), userId: memberId,
+        chatId: chat._id, messageId: msg._id, event,
+        senderId: msg.senderId, senderName: msg.senderName || "",
+        kind: msg.kind || "text", text: msg.text || "",
+        newText: newText || "", url: st.saveMedia ? (msg.url || "") : "",
+        sticker: msg.sticker || "", fileName: msg.fileName || "",
+        forwardedFrom: msg.forwardedFrom || "",
+        originalCreatedAt: msg.createdAt, savedAt: now() });
+    }
+    return keepMedia;
+  }
+  function historyView(h) {
+    return { id: h._id, chatId: h.chatId, messageId: h.messageId,
+      event: h.event, senderId: h.senderId, senderName: h.senderName,
+      kind: h.kind, text: h.text, newText: h.newText || "",
+      url: h.url || "", sticker: h.sticker || "",
+      fileName: h.fileName || "", forwardedFrom: h.forwardedFrom || "",
+      originalCreatedAt: h.originalCreatedAt, savedAt: h.savedAt };
+  }
+
   function publicUser(u, forSelf) {
     if (!u) return null;
     const bd = u.birthday || "";
@@ -210,10 +346,14 @@ module.exports = function createChat(deps) {
       mobile: (forSelf || !u.hideMobile) ? (u.mobile || "") : "",
       hideMobile: !!u.hideMobile,
       personalChannelId: u.personalChannelId || "",
-      numericId: String(parseInt(crypto.createHash("sha256").update(u._id).digest("hex").slice(0,10),16)%900000000+100000000),
+      numericId: numericIdOf(u),
+      emojiStatus: settingsOf(u).premiumLocal.emojiStatus,
+      profileColor: settingsOf(u).premiumLocal.profileColor,
+      settings: forSelf ? settingsOf(u) : undefined,
       autoReplyEnabled: forSelf ? !!u.autoReplyEnabled : undefined,
       autoReplyMessage: forSelf ? (u.autoReplyMessage || "") : undefined,
-      online: now() - (u.lastSeen || 0) < 60000, lastSeen: u.lastSeen || 0 };
+      online: !presenceHidden(u) && now() - (u.lastSeen || 0) < 60000,
+      lastSeen: u.lastSeen || 0 };
   }
   async function chatView(c, userId) {
     const members = [];
@@ -274,7 +414,7 @@ module.exports = function createChat(deps) {
     if (!s || s.expiresAt < now()) return null;
     const u = await findUserById(s.userId);
     if (!u) return null;
-    if (now() - (u.lastSeen || 0) > 20000) {
+    if (!presenceHidden(u) && now() - (u.lastSeen || 0) > 20000) {
       u.lastSeen = now();
       updateUser(u._id, { lastSeen: u.lastSeen }).catch(() => {});
     }
@@ -371,9 +511,15 @@ module.exports = function createChat(deps) {
   }
   /* Hard-delete messages for everyone: DB row gone, pin cleared,
      reply quotes scrubbed, own Cloudinary media destroyed. */
-  async function hardDeleteMessages(chat, msgs) {
+  async function hardDeleteMessages(chat, msgs, opts) {
     const ids = msgs.map(m => m._id);
-    for (const m of msgs) await cleanupMedia(m.url, ids);
+    for (const m of msgs) {
+      let keepMedia = false;
+      if (!(opts && opts.skipHistory) && !m.deleted)
+        keepMedia = await saveHistorySnapshots(chat, m, "deleted")
+          .catch(() => false);
+      if (!keepMedia) await cleanupMedia(m.url, ids);
+    }
     for (const m of msgs) await deleteMessageDoc(m._id);
     if (chat.pinned && ids.includes(chat.pinned.id)) {
       await updateChat(chat._id, { pinned: null }); chat.pinned = null;
@@ -458,7 +604,8 @@ module.exports = function createChat(deps) {
           const passwordHash = await withAuthSlot(() => hashCode(b.password));
           const user = { _id: uid("u"), username, displayName, bio: "",
             avatarUrl: "", birthday: "", hideBirthYear: false, lastName:"", music:"", mobile:"", hideMobile:true, personalChannelId:"", autoReplyEnabled:false, autoReplyMessage:"",
-            passwordHash, color: COLORS[Math.floor(Math.random() * COLORS.length)],
+            passwordHash, settings: defaultSettings(),
+            color: COLORS[Math.floor(Math.random() * COLORS.length)],
             createdAt: now(), lastSeen: now() };
           try { await saveUser(user); }
           catch (e) {
@@ -472,8 +619,10 @@ module.exports = function createChat(deps) {
           () => verifyCode(b.password, user.passwordHash));
         if (!ok)
           return send(req, res, 401, { error: "Wrong username or password" }), true;
-        user.lastSeen = now();
-        await updateUser(user._id, { lastSeen: user.lastSeen });
+        if (!presenceHidden(user)) {
+          user.lastSeen = now();
+          await updateUser(user._id, { lastSeen: user.lastSeen });
+        }
         const token = await newSession(user._id);
         return send(req, res, 200, { token, user: publicUser(user, true) }), true;
       }
@@ -489,6 +638,107 @@ module.exports = function createChat(deps) {
       if (req.method === "GET" && p === "/api/chat/me") {
         return send(req, res, 200, { user: publicUser(me, true) }), true;
       }
+      if (req.method === "GET" && p === "/api/chat/settings") {
+        return send(req, res, 200, { settings: settingsOf(me) }), true;
+      }
+      if (req.method === "PUT" && p === "/api/chat/settings") {
+        const b = await readJSON(req).catch(() => null);
+        const patch = b && b.settings !== undefined ? b.settings : b;
+        if (!bodyOk(b, ["settings", ...Object.keys(defaultSettings())]))
+          return send(req, res, 400, { error: "Invalid settings" }), true;
+        const merged = mergeSettings(settingsOf(me), patch);
+        if (!merged)
+          return send(req, res, 400, { error: "Invalid settings" }), true;
+        await updateUser(me._id, { settings: merged }); me.settings = merged;
+        return send(req, res, 200,
+          { settings: merged, user: publicUser(me, true) }), true;
+      }
+      if (p === "/api/chat/filters" || p.startsWith("/api/chat/filters/")) {
+        const cur = settingsOf(me);
+        const saveFilters = async (filters) => {
+          const merged = Object.assign({}, cur, { filters });
+          await updateUser(me._id, { settings: merged }); me.settings = merged;
+          return merged;
+        };
+        if (req.method === "GET" && p === "/api/chat/filters")
+          return send(req, res, 200, { filters: cur.filters }), true;
+        if (req.method === "POST" && p === "/api/chat/filters/import") {
+          const b = await readJSON(req).catch(() => null);
+          if (!bodyOk(b, ["filters", "replace"]) ||
+              !Array.isArray(b.filters) || b.filters.length > 50 ||
+              (b.replace !== undefined && typeof b.replace !== "boolean"))
+            return send(req, res, 400, { error: "Invalid filters" }), true;
+          const cleaned = b.filters.map(cleanFilter);
+          if (cleaned.some(f => !f))
+            return send(req, res, 400,
+              { error: "A filter pattern is not a valid regex" }), true;
+          const next = (b.replace ? cleaned
+            : [...cur.filters, ...cleaned]).slice(0, 50);
+          await saveFilters(next);
+          return send(req, res, 200, { filters: next }), true;
+        }
+        if (req.method === "POST" && p === "/api/chat/filters") {
+          const b = await readJSON(req).catch(() => null);
+          const f = b && bodyOk(b, ["filter"]) ? cleanFilter(b.filter) : null;
+          if (!f) return send(req, res, 400,
+            { error: "Invalid filter or regex" }), true;
+          if (cur.filters.length >= 50)
+            return send(req, res, 400, { error: "Filter limit reached" }), true;
+          const next = [...cur.filters, f];
+          await saveFilters(next);
+          return send(req, res, 201, { filter: f, filters: next }), true;
+        }
+        const fm = /^\/api\/chat\/filters\/([a-z][a-f0-9]{24})$/.exec(p);
+        if (fm && req.method === "PUT") {
+          const b = await readJSON(req).catch(() => null);
+          const f = b && bodyOk(b, ["filter"]) ? cleanFilter(b.filter) : null;
+          if (!f) return send(req, res, 400,
+            { error: "Invalid filter or regex" }), true;
+          if (!cur.filters.some(x => x.id === fm[1]))
+            return send(req, res, 404, { error: "Filter not found" }), true;
+          f.id = fm[1];
+          const next = cur.filters.map(x => x.id === fm[1] ? f : x);
+          await saveFilters(next);
+          return send(req, res, 200, { filter: f, filters: next }), true;
+        }
+        if (fm && req.method === "DELETE") {
+          const next = cur.filters.filter(x => x.id !== fm[1]);
+          await saveFilters(next);
+          return send(req, res, 200, { ok: true, filters: next }), true;
+        }
+        return send(req, res, 404, { error: "Route not found" }), true;
+      }
+      if (p === "/api/chat/history" || p === "/api/chat/history/clear") {
+        if (!queryKeysOk(url))
+          return send(req, res, 400, { error: "Invalid query" }), true;
+        let chatId = String(url.searchParams.get("chatId") || "");
+        if (req.method === "POST" && p === "/api/chat/history/clear") {
+          const b = await readJSON(req).catch(() => ({}));
+          if (!bodyOk(b || {}, ["chatId"]))
+            return send(req, res, 400, { error: "Invalid history" }), true;
+          chatId = String(b.chatId || chatId);
+        }
+        if (chatId && !ID_RE.test(chatId))
+          return send(req, res, 400, { error: "Invalid chat" }), true;
+        if (req.method === "GET" && p === "/api/chat/history") {
+          const rows = (await allDocs("history"))
+            .filter(h => h.userId === me._id &&
+              (!chatId || h.chatId === chatId))
+            .sort((a, b) => b.savedAt - a.savedAt).slice(0, 200);
+          return send(req, res, 200,
+            { history: rows.map(historyView) }), true;
+        }
+        if ((req.method === "DELETE" && p === "/api/chat/history") ||
+            (req.method === "POST" && p === "/api/chat/history/clear")) {
+          const mine = (await allDocs("history")).filter(h =>
+            h.userId === me._id && (!chatId || h.chatId === chatId));
+          for (const h of mine) await deleteDoc("history", h._id);
+          return send(req, res, 200,
+            { ok: true, cleared: mine.length }), true;
+        }
+        return send(req, res, 404, { error: "Route not found" }), true;
+      }
+
       if (req.method === "PUT" && p === "/api/chat/me") {
         const b = await readJSON(req).catch(() => null);
         if (!bodyOk(b, ["displayName", "bio", "avatarUrl",
@@ -563,6 +813,26 @@ module.exports = function createChat(deps) {
         const rows=(await allDocs("gifts")).filter(x=>x.toId===me._id).sort((a,b)=>b.createdAt-a.createdAt);
         return send(req,res,200,{gifts:rows.map(x=>({id:x._id,name:x.name||"Gift",fromName:x.fromName||"",createdAt:x.createdAt}))}),true;
       }
+
+      if (req.method === "GET" && p.startsWith("/api/chat/profile/id/")) {
+        const nid = p.slice("/api/chat/profile/id/".length);
+        if (!/^\d{9}$/.test(nid))
+          return send(req, res, 400, { error: "Enter a 9-digit ID" }), true;
+        const u = (await allUsers()).find(x => numericIdOf(x) === nid);
+        if (!u) return send(req, res, 404, { error: "User not found" }), true;
+        let channel = null;
+        if (u.personalChannelId) { const c = await findChat(u.personalChannelId);
+          if (c && c.type === "channel") channel = { id: c._id, title: c.title,
+            avatarUrl: c.avatarUrl || "", subscribers: c.members.length,
+            lastMessage: c.lastMessage || null, updatedAt: c.updatedAt }; }
+        const posts = (await allDocs("posts"))
+          .filter(x => x.userId === u._id && !x.archived)
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .map(x => ({ id: x._id, url: x.url, text: x.text || "",
+            createdAt: x.createdAt }));
+        return send(req, res, 200,
+          { user: publicUser(u, u._id === me._id), channel, posts }), true;
+      }
       if (req.method === "GET" && p.startsWith("/api/chat/profile/")) {
         const uname=p.slice("/api/chat/profile/".length).toLowerCase();
         if(!USER_RE.test(uname)) return send(req,res,400,{error:"Invalid username"}),true;
@@ -580,8 +850,15 @@ module.exports = function createChat(deps) {
         const q = String(url.searchParams.get("q") || "").trim()
           .replace(/^@/, "").slice(0, 40);
         if (q.length < 2) return send(req, res, 200, { users: [] }), true;
-        const rows = await searchUsers(q, me._id);
-        return send(req, res, 200, { users: rows.map(publicUser) }), true;
+        let rows = await searchUsers(q, me._id);
+        if (/^\d{9}$/.test(q)) {
+          const byId = (await allUsers())
+            .filter(u => u._id !== me._id && numericIdOf(u) === q);
+          rows = [...byId, ...rows.filter(u =>
+            !byId.some(x => x._id === u._id))];
+        }
+        return send(req, res, 200,
+          { users: rows.map(u => publicUser(u)) }), true;
       }
       if (req.method === "GET" && p === "/api/chat/discover") {
         if (!queryKeysOk(url)) return send(req, res, 400, { error: "Invalid query" }), true;
@@ -777,6 +1054,9 @@ module.exports = function createChat(deps) {
         const st = await findDoc("stories", storyMatch[1]);
         if (!st || st.expiresAt <= now())
           return send(req, res, 404, { error: "Story not found" }), true;
+        if (ghostOf(me).dontReadStories && st.userId !== me._id)
+          return send(req, res, 200,
+            { story: storyView(st, me._id), ghost: true }), true;
         const seenBy = [...new Set([...(st.seenBy || []), me._id])];
         await updateDoc("stories", st._id, { seenBy }); st.seenBy = seenBy;
         return send(req, res, 200, { story: storyView(st, me._id) }), true;
@@ -943,7 +1223,7 @@ module.exports = function createChat(deps) {
             if (!allowed) return send(req, res, 403,
               { error: "Only the owner can clear for everyone" }), true;
             const all = await allMessagesIn(chat._id);
-            await hardDeleteMessages(chat, all);
+            await hardDeleteMessages(chat, all, { skipHistory: true });
             await updateChat(chat._id, { clearedBefore: {}, pinned: null });
             return send(req, res, 200,
               { ok: true, cleared: all.length, scope: "everyone" }), true;
@@ -1051,7 +1331,7 @@ module.exports = function createChat(deps) {
           const b = await readJSON(req).catch(() => null);
           if (!bodyOk(b, ["text", "sendAt"]) || !str(b.text, 4000) ||
               !b.text.trim() || typeof b.sendAt !== "number" ||
-              b.sendAt < now() + 30000 || b.sendAt > now() + 366 * 24 * 3600 * 1000)
+              b.sendAt < now() + 3000 || b.sendAt > now() + 366 * 24 * 3600 * 1000)
             return send(req, res, 400,
               { error: "Pick a future time for the message" }), true;
           const doc = { _id: uid("q"), chatId: chat._id,
@@ -1062,15 +1342,25 @@ module.exports = function createChat(deps) {
             chatId: doc.chatId, text: doc.text, sendAt: doc.sendAt } }), true;
         }
         if (req.method === "POST" && sub === "/read") {
+          const b = await readJSON(req).catch(() => ({}));
+          const interact = !!(b && b.interact === true);
+          const g = ghostOf(me);
+          if (g.dontRead && !(interact && g.readOnInteract) &&
+              !(b && b.force === true))
+            return send(req, res, 200,
+              { ok: true, ghost: true, marked: false }), true;
           await markRead(chat._id, me._id);
-          return send(req, res, 200, { ok: true }), true;
+          return send(req, res, 200, { ok: true, marked: true }), true;
         }
         if (req.method === "POST" && sub === "/typing") {
+          if (ghostOf(me).dontSendTyping)
+            return send(req, res, 200, { ok: true, ghost: true }), true;
           if (!typing.has(chat._id)) typing.set(chat._id, new Map());
           typing.get(chat._id).set(me._id, now() + 6000);
           return send(req, res, 200, { ok: true }), true;
         }
         if (req.method === "GET" && sub === "/messages") {
+          await deliverScheduled().catch(() => {});
           if (!queryKeysOk(url))
             return send(req, res, 400, { error: "Invalid query" }), true;
           const rawBefore = url.searchParams.get("before");
@@ -1080,6 +1370,8 @@ module.exports = function createChat(deps) {
             return send(req, res, 400, { error: "Invalid paging" }), true;
           const limit = Math.min(100, Math.max(1,
             parseInt(rawLimit || "50", 10) || 50));
+          if (url.searchParams.get("read") === "1")
+            await markRead(chat._id, me._id);
           const rows = await messagesIn(chat._id,
             rawBefore ? parseInt(rawBefore, 10) : null, limit, me._id,
             (chat.clearedBefore || {})[me._id] || 0);
@@ -1187,6 +1479,8 @@ module.exports = function createChat(deps) {
             reactions: {}, poll,
             readBy: [me._id], createdAt: now() };
           await saveMessage(msg);
+          if (ghostOf(me).readOnInteract)
+            await markRead(chat._id, me._id).catch(() => {});
           const preview = previewFor(kind, msg.text);
           await updateChat(chat._id, { updatedAt: msg.createdAt, hiddenFor: [],
             lastMessage: { text: preview, senderId: me._id,
@@ -1261,6 +1555,8 @@ module.exports = function createChat(deps) {
             ? list.filter(id => id !== me._id) : [...list, me._id];
           if (!reactions[b.emoji].length) delete reactions[b.emoji];
           await updateMessage(msg._id, { reactions }); msg.reactions = reactions;
+          if (ghostOf(me).readOnInteract)
+            await markRead(chat._id, me._id).catch(() => {});
           return send(req, res, 200, { message: messageView(msg) }), true;
         }
         if (!msg.poll)
@@ -1296,8 +1592,10 @@ module.exports = function createChat(deps) {
           return send(req, res, 403,
             { error: "You are not in that chat" }), true;
         const b = await readJSON(req).catch(() => null);
-        if (!bodyOk(b, ["toChatId"]) || typeof b.toChatId !== "string" ||
-            !ID_RE.test(b.toChatId))
+        if (!bodyOk(b, ["toChatId", "hideAuthor", "hideCaption"]) ||
+            typeof b.toChatId !== "string" || !ID_RE.test(b.toChatId) ||
+            (b.hideAuthor !== undefined && typeof b.hideAuthor !== "boolean") ||
+            (b.hideCaption !== undefined && typeof b.hideCaption !== "boolean"))
           return send(req, res, 400, { error: "Choose a chat" }), true;
         const target = await findChat(b.toChatId);
         if (!target || !target.members.includes(me._id))
@@ -1306,12 +1604,16 @@ module.exports = function createChat(deps) {
         if (target.type === "channel" && target.ownerId !== me._id)
           return send(req, res, 403,
             { error: "Only the channel owner can post there" }), true;
+        const hideCaption = !!b.hideCaption &&
+          ["photo","video","file","audio","sticker","gif"].includes(msg.kind);
         const copy = { _id: uid("m"), chatId: target._id, senderId: me._id,
-          senderName: me.displayName, text: msg.text || "",
+          senderName: me.displayName,
+          text: hideCaption ? "" : (msg.text || ""),
           kind: msg.kind || "text", url: msg.url || "",
           sticker: msg.sticker || "", fileName: msg.fileName || "",
           size: msg.size || 0, replyTo: null,
-          forwardedFrom: msg.forwardedFrom || msg.senderName || "",
+          forwardedFrom: b.hideAuthor ? ""
+            : (msg.forwardedFrom || msg.senderName || ""),
           edited: false, deleted: false, deletedFor: [], readBy: [me._id],
           reactions: {}, poll: msg.poll ? { question: msg.poll.question,
             options: msg.poll.options.map(o => ({ text: o.text, votes: [] })),
@@ -1367,6 +1669,10 @@ module.exports = function createChat(deps) {
         const b = await readJSON(req).catch(() => null);
         if (!bodyOk(b, ["text"]) || !str(b.text, 4000) || !b.text.trim())
           return send(req, res, 400, { error: "Invalid text" }), true;
+        const editChat = await findChat(msg.chatId);
+        if (editChat && msg.text !== b.text.trim())
+          await saveHistorySnapshots(editChat, msg, "edited", b.text.trim())
+            .catch(() => {});
         await updateMessage(msg._id, { text: b.text.trim(), edited: true });
         msg.text = b.text.trim(); msg.edited = true;
         const ownerChat = await findChat(msg.chatId);

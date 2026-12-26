@@ -220,3 +220,7 @@ Profile picture: apni DP upload/change/remove (Cloudinary), group/channel DP own
 
 ## v36
 Profile page (badi DP, ID, Set Photo/Edit Info/Settings, profile music, personal channel card, mobile privacy, bio/username/birthday), Posts/Archived Posts/Gifts tabs, Account edit page aur Chat Automation auto-reply. Naye collections: chat_posts, chat_gifts.
+
+
+## v37
+Ghost Mode & AyuGram-style settings (original code): don't read messages/stories, don't send online/typing, auto-offline, read-on-interact, alert before story, ghost scheduled delay (12s), local premium emoji status + profile color, deleted/edited message history saving (chat_history collection, media kept when save-media on), regex filters (shared/per-chat, reversed, case-insensitive, hide blocked, import/export JSON), forward options (hide author/caption), peek preview + peek online, in-app notification settings (sound/vibrate/preview), simple replies, open profile by 9-digit ID, message shot, hide counters / hide All Chats folder. Naya collection: chat_history. Koi naya env var / card nahi. Deploy ke baad root par version 37.0 aana chahiye. Push notification (FCM) abhi nahi hai — Firebase keys nahi hain.

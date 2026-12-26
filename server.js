@@ -584,8 +584,8 @@ const server = http.createServer(async (req, res) => {
         uploaderConfigured: !!uploaderHash,
         auth: "argon2id",
         roles: ["viewer", "uploader", "admin"],
-        chat: true, version: "36.0", stickers: true, delete: true, profiles: true,
-        features: { reactions: true, polls: true, scheduled: true, stories: true, calls: true, gif: true, profile: true, posts: true, gifts: true, autoReply: true },
+        chat: true, version: "37.0", stickers: true, delete: true, profiles: true, ghost: true,
+        features: { reactions: true, polls: true, scheduled: true, stories: true, calls: true, gif: true, profile: true, posts: true, gifts: true, autoReply: true, ghostMode: true, messageHistory: true, filters: true, forwardOptions: true, peek: true, emojiStatus: true },
         rateLimit: { read: RL.read.limit, auth: RL.auth.limit,
                      mutate: RL.mutate.limit, perMinute: true }
       });

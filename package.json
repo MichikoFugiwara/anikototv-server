@@ -4,7 +4,7 @@
     "ioredis": "^5.4.1",
     "hash-wasm": "^4.13.0"
   },
-  "description": "An!kotoTv Chat server v36 (profile, posts, gifts, auto-reply; Render free + MongoDB Atlas + Cloudinary free)",
+  "description": "An!kotoTv Chat server v37 (Ghost Mode, message history, filters, profile/posts/gifts; Render free + MongoDB Atlas + Cloudinary free)",
   "engines": {
     "node": ">=18"
   },
